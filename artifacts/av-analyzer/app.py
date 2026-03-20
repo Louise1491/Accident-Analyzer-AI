@@ -11,7 +11,7 @@ st.set_page_config(
 )
 
 st.title("🚔 AV Incident Investigation System")
-st.caption("Multi-source analysis · Policy rule enforcement · Conflict detection")
+st.caption("Multi-source analysis · Policy rule enforcement · Conflict detection · Liability assessment")
 
 api_key = os.environ.get("OPENAI_API_KEY", "")
 if not api_key:
@@ -31,6 +31,15 @@ SYSTEM_PROMPT = (
     "Return ONLY the JSON object, no markdown, no explanation."
 )
 
+LIABILITY_PARTIES = {
+    "av":     "⚙️ Autonomous System",
+    "human":  "🧑 Human Driver",
+    "shared": "⚖️ Shared Responsibility",
+    "unclear":"❓ Unclear — Requires Investigation",
+}
+
+
+# ── CORE FUNCTIONS ─────────────────────────────────────────────────────────────
 
 def analyze(client: openai.OpenAI, text: str) -> dict:
     response = client.chat.completions.create(
@@ -79,64 +88,162 @@ def apply_policy_rules(result: dict, description: str) -> tuple[dict, list[str]]
     return result, triggered
 
 
-def compute_conflict(r1: dict, r2: dict) -> tuple[int, list[str]]:
-    """Returns conflict score (0-2) and list of conflict descriptions."""
+def compute_conflict(r1: dict, r2: dict) -> tuple[int, list]:
     conflicts = []
 
     def norm(s: str) -> str:
         return s.strip().lower()
 
-    # collision_type: major if completely different words
-    ct1 = norm(r1.get("collision_type", ""))
-    ct2 = norm(r2.get("collision_type", ""))
+    ct1, ct2 = norm(r1.get("collision_type", "")), norm(r2.get("collision_type", ""))
     if ct1 != ct2:
-        w1 = set(ct1.split())
-        w2 = set(ct2.split())
-        overlap = w1 & w2
-        if not overlap:
-            conflicts.append(("major", "collision_type", ct1, ct2))
-        else:
-            conflicts.append(("minor", "collision_type", ct1, ct2))
+        overlap = set(ct1.split()) & set(ct2.split())
+        conflicts.append(("major" if not overlap else "minor", "collision_type", ct1, ct2))
 
-    rc1 = norm(r1.get("root_cause", ""))
-    rc2 = norm(r2.get("root_cause", ""))
+    rc1, rc2 = norm(r1.get("root_cause", "")), norm(r2.get("root_cause", ""))
     if rc1 != rc2:
         conflicts.append(("major", "root_cause", rc1, rc2))
 
-    rl1 = norm(r1.get("risk_level", ""))
-    rl2 = norm(r2.get("risk_level", ""))
+    rl1, rl2 = norm(r1.get("risk_level", "")), norm(r2.get("risk_level", ""))
     if rl1 != rl2:
         diff = abs(RISK_ORDER.get(rl1, 0) - RISK_ORDER.get(rl2, 0))
-        severity = "major" if diff > 1 else "minor"
-        conflicts.append((severity, "risk_level", rl1, rl2))
+        conflicts.append(("major" if diff > 1 else "minor", "risk_level", rl1, rl2))
 
     has_major = any(c[0] == "major" for c in conflicts)
     has_minor = any(c[0] == "minor" for c in conflicts)
-    score = 2 if has_major else (1 if has_minor else 0)
-    return score, conflicts
+    return (2 if has_major else (1 if has_minor else 0)), conflicts
+
+
+def merge_results(r1: dict, r2: dict, conflict_score: int) -> dict:
+    merged = {k: r1.get(k, r2.get(k, "")) for k in ("collision_type", "root_cause", "risk_level", "reasoning")}
+    rl1, rl2 = r1.get("risk_level", "low"), r2.get("risk_level", "low")
+    merged["risk_level"] = rl1 if RISK_ORDER.get(rl1, 0) >= RISK_ORDER.get(rl2, 0) else rl2
+    avg_conf = (r1.get("confidence", 0) + r2.get("confidence", 0)) / 2
+    merged["confidence"] = max(0.0, round(avg_conf - {0: 0.0, 1: 0.1, 2: 0.2}.get(conflict_score, 0), 2))
+    return merged
+
+
+def compute_liability(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+    conflict_score: int,
+) -> dict:
+    """
+    Rule-based liability attribution.
+    Returns: { party, confidence, reasoning, rules_fired }
+    """
+    root_cause = final.get("root_cause", "").lower()
+    combined = (police_text + " " + vehicle_text).lower()
+
+    party = "unclear"
+    rules_fired = []
+    reasoning_parts = []
+
+    # Signals
+    av_failed_detect = root_cause == "perception" or any(k in combined for k in [
+        "failed to detect", "did not detect", "sensor failure", "missed",
+        "lidar failed", "radar failed", "camera failed", "blind spot"
+    ])
+    av_detected_no_response = root_cause == "planning" or any(k in combined for k in [
+        "detected but", "saw but", "identified but", "failed to brake",
+        "failed to stop", "insufficient braking", "delayed response",
+        "response time", "latency", "planning failure"
+    ])
+    human_caused = root_cause == "human" or any(k in combined for k in [
+        "driver error", "human error", "driver failed", "ran red light",
+        "wrong lane", "intoxicated", "distracted driver", "speeding",
+        "jaywalking", "darted", "sudden movement", "unpredictable"
+    ])
+    av_failed_mitigate = any(k in combined for k in [
+        "failed to mitigate", "could have avoided", "av failed", "system failed",
+        "emergency brake", "emergency braking", "did not respond", "no response"
+    ])
+    human_unpredictable = any(k in combined for k in [
+        "unpredictable", "darted", "sudden", "unexpected", "erratic",
+        "jaywalking", "wrong way", "without warning"
+    ])
+
+    # Rule 1 — Human caused initial impact AND AV failed to mitigate → shared
+    if human_caused and av_failed_mitigate:
+        party = "shared"
+        rules_fired.append("Human caused initial conditions AND AV failed to mitigate")
+        reasoning_parts.append(
+            "Evidence indicates the human driver contributed to the initial impact conditions, "
+            "while the autonomous system also failed to execute a mitigating response."
+        )
+
+    # Rule 2 — AV failed to detect hazard → AV responsible
+    if av_failed_detect and not human_caused:
+        party = "av"
+        rules_fired.append("AV failed to detect hazard (perception failure)")
+        reasoning_parts.append(
+            "The autonomous system failed to detect a hazard that should have been within "
+            "sensor range, indicating a perception-layer deficiency attributable to the AV."
+        )
+
+    # Rule 3 — AV detected but response insufficient → AV (planning/control)
+    if av_detected_no_response and not human_caused:
+        party = "av"
+        rules_fired.append("AV detected hazard but response was insufficient (planning/control failure)")
+        reasoning_parts.append(
+            "The system registered the hazard but failed to execute an adequate response, "
+            "pointing to a planning or control failure within the autonomous stack."
+        )
+
+    # Rule 4 — Human unpredictable AND no AV fault signals → partial human
+    if human_unpredictable and not av_failed_detect and not av_detected_no_response:
+        party = "human"
+        rules_fired.append("Human behavior was unpredictable; no clear AV system fault detected")
+        reasoning_parts.append(
+            "The incident appears to have been triggered by unpredictable human behavior "
+            "that exceeded the reasonably foreseeable operating domain of the AV system."
+        )
+
+    # Rule 5 — Both AV and human signals present → shared
+    if av_failed_detect and human_caused and party != "shared":
+        party = "shared"
+        rules_fired.append("Both AV perception failure and human fault signals present")
+        reasoning_parts.append(
+            "Signals from both sources suggest contributing factors on both the human and "
+            "autonomous system sides, warranting a shared liability determination."
+        )
+
+    # Fallback
+    if party == "unclear" and not rules_fired:
+        reasoning_parts.append(
+            "Insufficient evidence in the available reports to conclusively attribute "
+            "responsibility to any single party. A full investigation is required."
+        )
+
+    # Base confidence: higher when rule signals are unambiguous
+    base_conf = 0.85 if len(rules_fired) == 1 else (0.70 if len(rules_fired) > 1 else 0.45)
+
+    # Penalise for source conflict
+    conflict_penalty = {0: 0.0, 1: 0.12, 2: 0.25}.get(conflict_score, 0)
+    liability_confidence = max(0.10, round(base_conf - conflict_penalty, 2))
+
+    # Force "unclear" if confidence too low after conflict penalty
+    if liability_confidence < 0.35 and party != "unclear":
+        reasoning_parts.append(
+            "Due to significant conflict between source reports, this determination "
+            "carries high uncertainty and must be reviewed by a qualified investigator."
+        )
+        party = "unclear"
+
+    return {
+        "party": party,
+        "confidence": liability_confidence,
+        "reasoning": " ".join(reasoning_parts) if reasoning_parts else "No clear liability signal found.",
+        "rules_fired": rules_fired,
+    }
 
 
 def risk_badge(risk: str) -> str:
     return {"low": "🟢 Low", "medium": "🟡 Medium", "high": "🔴 High"}.get(risk.lower(), f"⚪ {risk}")
 
 
-def merge_results(r1: dict, r2: dict, conflict_score: int) -> dict:
-    """Merge two results into a final decision, preferring higher risk."""
-    merged = {}
-    for key in ("collision_type", "root_cause", "risk_level", "reasoning"):
-        merged[key] = r1.get(key, r2.get(key, ""))
-
-    # Take the higher risk level
-    rl1 = r1.get("risk_level", "low")
-    rl2 = r2.get("risk_level", "low")
-    merged["risk_level"] = rl1 if RISK_ORDER.get(rl1, 0) >= RISK_ORDER.get(rl2, 0) else rl2
-
-    # Average confidence, then penalize by conflict
-    avg_conf = (r1.get("confidence", 0) + r2.get("confidence", 0)) / 2
-    penalty = {0: 0.0, 1: 0.1, 2: 0.2}.get(conflict_score, 0)
-    merged["confidence"] = max(0.0, round(avg_conf - penalty, 2))
-
-    return merged
+def liability_color(party: str) -> str:
+    return {"av": "error", "human": "warning", "shared": "warning", "unclear": "info"}.get(party, "info")
 
 
 # ── INPUT SECTION ──────────────────────────────────────────────────────────────
@@ -146,29 +253,25 @@ col_left, col_right = st.columns(2)
 with col_left:
     st.markdown("**🗂 Police Report**")
     police_text = st.text_area(
-        "police_report",
-        label_visibility="collapsed",
+        "police_report", label_visibility="collapsed",
         placeholder=(
             "e.g. Officers arrived at the scene at 14:32. The AV struck a pedestrian "
             "in the crosswalk. Driver reported the system gave no warning before impact. "
             "Road conditions were dry and visibility was clear."
         ),
-        height=200,
-        key="police",
+        height=200, key="police",
     )
 
 with col_right:
     st.markdown("**🖥 Vehicle System Report**")
     vehicle_text = st.text_area(
-        "vehicle_report",
-        label_visibility="collapsed",
+        "vehicle_report", label_visibility="collapsed",
         placeholder=(
             "e.g. System log shows lidar detected obstruction at 2.1s before impact. "
             "Emergency braking was triggered but deceleration was insufficient. "
             "Sensor fusion pipeline flagged a latency spike of 340ms prior to event."
         ),
-        height=200,
-        key="vehicle",
+        height=200, key="vehicle",
     )
 
 can_run = bool(police_text.strip()) and bool(vehicle_text.strip())
@@ -192,24 +295,23 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
             st.error(f"Failed to analyze vehicle report: {e}")
             st.stop()
 
-    # Apply policy rules to each
     police_adj, police_rules = apply_policy_rules(police_raw, police_text)
     vehicle_adj, vehicle_rules = apply_policy_rules(vehicle_raw, vehicle_text)
-
-    # Use policy-adjusted results for conflict + merge
     conflict_score, conflicts = compute_conflict(police_adj, vehicle_adj)
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
+    liability = compute_liability(final, police_text, vehicle_text, conflict_score)
+
+    FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
+    LABELS = {
+        "collision_type": "Collision Type", "risk_level": "Risk Level",
+        "root_cause": "Root Cause", "confidence": "Confidence"
+    }
+    conflict_fields = {c[1] for c in conflicts}
 
     # ── SOURCE COMPARISON ───────────────────────────────────────────────────────
     st.divider()
     st.subheader("🔎 Source Comparison")
-
-    FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
-    LABELS = {"collision_type": "Collision Type", "risk_level": "Risk Level",
-               "root_cause": "Root Cause", "confidence": "Confidence"}
-
-    conflict_fields = {c[1] for c in conflicts}
 
     header_cols = st.columns([2, 3, 3, 1])
     header_cols[0].markdown("**Field**")
@@ -218,42 +320,29 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     header_cols[3].markdown("**Status**")
 
     for field in FIELDS:
-        v1 = police_adj.get(field, "—")
-        v2 = vehicle_adj.get(field, "—")
-
+        v1, v2 = police_adj.get(field, "—"), vehicle_adj.get(field, "—")
         if field == "risk_level":
-            display1 = risk_badge(str(v1))
-            display2 = risk_badge(str(v2))
+            d1, d2 = risk_badge(str(v1)), risk_badge(str(v2))
         elif field == "confidence":
-            display1 = f"{int(float(v1) * 100)}%"
-            display2 = f"{int(float(v2) * 100)}%"
+            d1, d2 = f"{int(float(v1)*100)}%", f"{int(float(v2)*100)}%"
         else:
-            display1 = str(v1).capitalize()
-            display2 = str(v2).capitalize()
-
-        is_conflict = field in conflict_fields
+            d1, d2 = str(v1).capitalize(), str(v2).capitalize()
         severity = next((c[0] for c in conflicts if c[1] == field), None)
-        status = ("🔴 Major" if severity == "major" else "🟡 Minor") if is_conflict else "✅ Match"
-
+        status = ("🔴 Major" if severity == "major" else "🟡 Minor") if field in conflict_fields else "✅ Match"
         row = st.columns([2, 3, 3, 1])
         row[0].markdown(f"**{LABELS[field]}**")
-        row[1].markdown(display1)
-        row[2].markdown(display2)
+        row[1].markdown(d1)
+        row[2].markdown(d2)
         row[3].markdown(status)
 
     # ── CONFLICT SCORE ──────────────────────────────────────────────────────────
     st.divider()
     score_label = {0: "✅ No Conflict", 1: "🟡 Minor Differences", 2: "🔴 Major Conflict"}
-    score_color = {0: "success", 1: "warning", 2: "error"}
-
     st.subheader(f"Conflict Score: {conflict_score}/2 — {score_label[conflict_score]}")
-
     if conflicts:
         for severity, field, v1, v2 in conflicts:
-            icon = "🔴" if severity == "major" else "🟡"
-            st.markdown(f"{icon} **{LABELS.get(field, field)}**: `{v1}` vs `{v2}`")
+            st.markdown(f"{'🔴' if severity == 'major' else '🟡'} **{LABELS.get(field, field)}**: `{v1}` vs `{v2}`")
 
-    # ── POLICY RULE OVERRIDES ───────────────────────────────────────────────────
     all_rules = list(dict.fromkeys(police_rules + vehicle_rules + final_rules))
     if all_rules:
         with st.expander("⚡ Policy Rule Overrides Applied", expanded=True):
@@ -262,7 +351,6 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
 
     # ── FINAL DECISION ──────────────────────────────────────────────────────────
     st.divider()
-
     if conflict_score == 2:
         st.error("🚨 **REQUIRES HUMAN REVIEW** — Major conflict between sources. Automated decision withheld.")
     elif conflict_score == 1:
@@ -271,20 +359,89 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         st.success("✅ Sources consistent. Final decision issued automatically.")
 
     st.subheader("📌 Final Decision")
-
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Collision Type", final.get("collision_type", "—").capitalize())
     c2.metric("Risk Level", risk_badge(final.get("risk_level", "—")))
     c3.metric("Root Cause", final.get("root_cause", "—").capitalize())
     conf_pct = int(final.get("confidence", 0) * 100)
     c4.metric(
-        "Confidence",
-        f"{conf_pct}%",
-        delta=f"-{int({1: 10, 2: 20}.get(conflict_score, 0))}% conflict penalty" if conflict_score > 0 else None,
+        "Confidence", f"{conf_pct}%",
+        delta=f"-{int({1:10,2:20}.get(conflict_score,0))}% conflict penalty" if conflict_score > 0 else None,
+        delta_color="inverse",
+    )
+    st.info(final.get("reasoning", ""))
+
+    # ── LIABILITY ASSESSMENT ────────────────────────────────────────────────────
+    st.divider()
+    st.subheader("⚖️ Liability Assessment")
+
+    party = liability["party"]
+    lib_conf = int(liability["confidence"] * 100)
+    lib_label = LIABILITY_PARTIES.get(party, "❓ Unclear")
+
+    # Party badge
+    if party == "av":
+        st.error(f"**Attributed Party: {lib_label}**")
+    elif party == "human":
+        st.warning(f"**Attributed Party: {lib_label}**")
+    elif party == "shared":
+        st.warning(f"**Attributed Party: {lib_label}**")
+    else:
+        st.info(f"**Attributed Party: {lib_label}**")
+
+    la1, la2 = st.columns([1, 3])
+    la1.metric(
+        "Liability Confidence",
+        f"{lib_conf}%",
+        delta=f"-{int({1:12,2:25}.get(conflict_score,0))}% conflict penalty" if conflict_score > 0 else None,
         delta_color="inverse",
     )
 
-    st.info(final.get("reasoning", ""))
+    with la2:
+        if lib_conf < 50:
+            st.warning(
+                f"⚠️ **High uncertainty** — liability confidence is only {lib_conf}%. "
+                "This assessment should not be used as a standalone legal or insurance determination.",
+                icon=None,
+            )
+        elif lib_conf < 70:
+            st.info(
+                f"ℹ️ Moderate confidence ({lib_conf}%). Further review is recommended before acting on this determination."
+            )
+        else:
+            st.success(f"Confidence is sufficient ({lib_conf}%) for preliminary review purposes.")
+
+    st.markdown("**Liability Reasoning**")
+    st.info(liability["reasoning"])
+
+    if liability["rules_fired"]:
+        with st.expander("📐 Liability Rules Triggered"):
+            for r in liability["rules_fired"]:
+                st.markdown(f"- {r}")
+    else:
+        with st.expander("📐 Liability Rules Triggered"):
+            st.markdown("_No specific liability rules matched. Defaulting to unclear._")
+
+    if party == "unclear" or lib_conf < 50:
+        st.error(
+            "🔍 **Recommended Action:** Refer to a qualified accident reconstructionist and legal counsel "
+            "before making any liability or coverage determination."
+        )
+    elif party == "shared":
+        st.warning(
+            "📋 **Recommended Action:** Conduct joint review with AV manufacturer and human driver's "
+            "insurer to apportion shared liability percentages."
+        )
+    elif party == "av":
+        st.error(
+            "📋 **Recommended Action:** Escalate to AV system manufacturer for root cause analysis "
+            "of the autonomous stack. Preserve all telemetry logs immediately."
+        )
+    else:
+        st.warning(
+            "📋 **Recommended Action:** Review human driver's actions and applicable traffic law "
+            "before finalising liability determination."
+        )
 
     # ── RAW AI OUTPUTS ──────────────────────────────────────────────────────────
     st.divider()
