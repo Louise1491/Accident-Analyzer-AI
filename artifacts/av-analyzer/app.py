@@ -3,6 +3,8 @@ import openai
 import json
 import os
 import copy
+from collections import Counter
+from datetime import datetime
 
 st.set_page_config(
     page_title="AV Incident Investigation System",
@@ -10,13 +12,14 @@ st.set_page_config(
     layout="wide",
 )
 
-st.title("🚔 AV Incident Investigation System")
-st.caption("Multi-source analysis · Policy rule enforcement · Conflict detection · Liability assessment")
-
 api_key = os.environ.get("OPENAI_API_KEY", "")
 if not api_key:
     st.error("No OpenAI API key found. Please set the OPENAI_API_KEY secret.")
     st.stop()
+
+# ── SESSION STATE ──────────────────────────────────────────────────────────────
+if "incidents" not in st.session_state:
+    st.session_state.incidents = []   # list of dicts: {party, root_cause, risk_level, conflict_score, timestamp}
 
 RISK_ORDER = {"low": 0, "medium": 1, "high": 2}
 
@@ -32,10 +35,17 @@ SYSTEM_PROMPT = (
 )
 
 LIABILITY_PARTIES = {
-    "av":     "⚙️ Autonomous System",
-    "human":  "🧑 Human Driver",
-    "shared": "⚖️ Shared Responsibility",
-    "unclear":"❓ Unclear — Requires Investigation",
+    "av":      "⚙️ Autonomous System",
+    "human":   "🧑 Human Driver",
+    "shared":  "⚖️ Shared Responsibility",
+    "unclear": "❓ Unclear — Requires Investigation",
+}
+
+PARTY_COLORS = {"av": "🔴", "human": "🟠", "shared": "🟡", "unclear": "⚪"}
+
+ROOT_CAUSE_LABELS = {
+    "perception": "Perception", "planning": "Planning",
+    "human": "Human", "environment": "Environment",
 }
 
 
@@ -91,7 +101,7 @@ def apply_policy_rules(result: dict, description: str) -> tuple[dict, list[str]]
 def compute_conflict(r1: dict, r2: dict) -> tuple[int, list]:
     conflicts = []
 
-    def norm(s: str) -> str:
+    def norm(s):
         return s.strip().lower()
 
     ct1, ct2 = norm(r1.get("collision_type", "")), norm(r2.get("collision_type", ""))
@@ -122,24 +132,13 @@ def merge_results(r1: dict, r2: dict, conflict_score: int) -> dict:
     return merged
 
 
-def compute_liability(
-    final: dict,
-    police_text: str,
-    vehicle_text: str,
-    conflict_score: int,
-) -> dict:
-    """
-    Rule-based liability attribution.
-    Returns: { party, confidence, reasoning, rules_fired }
-    """
+def compute_liability(final: dict, police_text: str, vehicle_text: str, conflict_score: int) -> dict:
     root_cause = final.get("root_cause", "").lower()
     combined = (police_text + " " + vehicle_text).lower()
-
     party = "unclear"
     rules_fired = []
     reasoning_parts = []
 
-    # Signals
     av_failed_detect = root_cause == "perception" or any(k in combined for k in [
         "failed to detect", "did not detect", "sensor failure", "missed",
         "lidar failed", "radar failed", "camera failed", "blind spot"
@@ -163,7 +162,6 @@ def compute_liability(
         "jaywalking", "wrong way", "without warning"
     ])
 
-    # Rule 1 — Human caused initial impact AND AV failed to mitigate → shared
     if human_caused and av_failed_mitigate:
         party = "shared"
         rules_fired.append("Human caused initial conditions AND AV failed to mitigate")
@@ -171,8 +169,6 @@ def compute_liability(
             "Evidence indicates the human driver contributed to the initial impact conditions, "
             "while the autonomous system also failed to execute a mitigating response."
         )
-
-    # Rule 2 — AV failed to detect hazard → AV responsible
     if av_failed_detect and not human_caused:
         party = "av"
         rules_fired.append("AV failed to detect hazard (perception failure)")
@@ -180,8 +176,6 @@ def compute_liability(
             "The autonomous system failed to detect a hazard that should have been within "
             "sensor range, indicating a perception-layer deficiency attributable to the AV."
         )
-
-    # Rule 3 — AV detected but response insufficient → AV (planning/control)
     if av_detected_no_response and not human_caused:
         party = "av"
         rules_fired.append("AV detected hazard but response was insufficient (planning/control failure)")
@@ -189,8 +183,6 @@ def compute_liability(
             "The system registered the hazard but failed to execute an adequate response, "
             "pointing to a planning or control failure within the autonomous stack."
         )
-
-    # Rule 4 — Human unpredictable AND no AV fault signals → partial human
     if human_unpredictable and not av_failed_detect and not av_detected_no_response:
         party = "human"
         rules_fired.append("Human behavior was unpredictable; no clear AV system fault detected")
@@ -198,8 +190,6 @@ def compute_liability(
             "The incident appears to have been triggered by unpredictable human behavior "
             "that exceeded the reasonably foreseeable operating domain of the AV system."
         )
-
-    # Rule 5 — Both AV and human signals present → shared
     if av_failed_detect and human_caused and party != "shared":
         party = "shared"
         rules_fired.append("Both AV perception failure and human fault signals present")
@@ -207,22 +197,16 @@ def compute_liability(
             "Signals from both sources suggest contributing factors on both the human and "
             "autonomous system sides, warranting a shared liability determination."
         )
-
-    # Fallback
     if party == "unclear" and not rules_fired:
         reasoning_parts.append(
             "Insufficient evidence in the available reports to conclusively attribute "
             "responsibility to any single party. A full investigation is required."
         )
 
-    # Base confidence: higher when rule signals are unambiguous
     base_conf = 0.85 if len(rules_fired) == 1 else (0.70 if len(rules_fired) > 1 else 0.45)
-
-    # Penalise for source conflict
     conflict_penalty = {0: 0.0, 1: 0.12, 2: 0.25}.get(conflict_score, 0)
     liability_confidence = max(0.10, round(base_conf - conflict_penalty, 2))
 
-    # Force "unclear" if confidence too low after conflict penalty
     if liability_confidence < 0.35 and party != "unclear":
         reasoning_parts.append(
             "Due to significant conflict between source reports, this determination "
@@ -238,12 +222,101 @@ def compute_liability(
     }
 
 
+def compute_insights(incidents: list) -> dict:
+    n = len(incidents)
+    if n == 0:
+        return {}
+    party_counts = Counter(r["party"] for r in incidents)
+    root_counts  = Counter(r["root_cause"] for r in incidents)
+    risk_counts  = Counter(r["risk_level"] for r in incidents)
+    conflict_counts = Counter(r["conflict_score"] for r in incidents)
+    avg_conf = sum(r["liability_confidence"] for r in incidents) / n
+    return {
+        "total": n,
+        "party_counts": dict(party_counts),
+        "root_counts": dict(root_counts),
+        "risk_counts": dict(risk_counts),
+        "conflict_counts": dict(conflict_counts),
+        "avg_liability_confidence": round(avg_conf * 100),
+        "top_root_cause": root_counts.most_common(1)[0][0] if root_counts else "—",
+        "top_risk": risk_counts.most_common(1)[0][0] if risk_counts else "—",
+    }
+
+
 def risk_badge(risk: str) -> str:
     return {"low": "🟢 Low", "medium": "🟡 Medium", "high": "🔴 High"}.get(risk.lower(), f"⚪ {risk}")
 
 
-def liability_color(party: str) -> str:
-    return {"av": "error", "human": "warning", "shared": "warning", "unclear": "info"}.get(party, "info")
+def pct(count, total):
+    return f"{round(count / total * 100)}%" if total else "—"
+
+
+def bar(count, total, color="blue"):
+    filled = round((count / total) * 20) if total else 0
+    return "█" * filled + "░" * (20 - filled)
+
+
+# ── HEADER ─────────────────────────────────────────────────────────────────────
+st.title("🚔 AV Incident Investigation System")
+st.caption("Multi-source analysis · Policy rule enforcement · Conflict detection · Liability assessment · Aggregate insights")
+
+# ── INSIGHTS PANEL (sidebar) ───────────────────────────────────────────────────
+with st.sidebar:
+    st.header("📊 Incident Insights")
+    incidents = st.session_state.incidents
+    insights = compute_insights(incidents)
+
+    if not incidents:
+        st.info("No incidents analyzed yet. Run an investigation to populate insights.")
+    else:
+        n = insights["total"]
+        st.metric("Total Incidents Analyzed", n)
+        st.metric("Avg Liability Confidence", f"{insights['avg_liability_confidence']}%")
+
+        st.divider()
+        st.markdown("**Liability Attribution**")
+        party_labels = {"av": "AV System", "human": "Human", "shared": "Shared", "unclear": "Unclear"}
+        for party, label in party_labels.items():
+            count = insights["party_counts"].get(party, 0)
+            icon = PARTY_COLORS.get(party, "⚪")
+            st.markdown(
+                f"{icon} **{label}** — {count} ({pct(count, n)})  \n"
+                f"`{bar(count, n)}`"
+            )
+
+        st.divider()
+        st.markdown("**Root Cause Breakdown**")
+        for rc, label in ROOT_CAUSE_LABELS.items():
+            count = insights["root_counts"].get(rc, 0)
+            st.markdown(f"- **{label}**: {count} ({pct(count, n)})")
+
+        st.divider()
+        st.markdown("**Risk Level Distribution**")
+        for rl, icon in [("high", "🔴"), ("medium", "🟡"), ("low", "🟢")]:
+            count = insights["risk_counts"].get(rl, 0)
+            st.markdown(f"{icon} **{rl.capitalize()}**: {count} ({pct(count, n)})")
+
+        st.divider()
+        st.markdown("**Conflict Score Distribution**")
+        for cs, label in [(0, "No conflict"), (1, "Minor"), (2, "Major")]:
+            count = insights["conflict_counts"].get(cs, 0)
+            st.markdown(f"- Score {cs} ({label}): {count} ({pct(count, n)})")
+
+        st.divider()
+        st.markdown(f"**Most Common Root Cause:** {ROOT_CAUSE_LABELS.get(insights['top_root_cause'], insights['top_root_cause']).capitalize()}")
+        st.markdown(f"**Most Common Risk Level:** {insights['top_risk'].capitalize() if insights['top_risk'] != '—' else '—'}")
+
+        if st.button("🗑 Clear All Incidents", use_container_width=True):
+            st.session_state.incidents = []
+            st.rerun()
+
+        st.divider()
+        st.markdown("**Case Log**")
+        for i, rec in enumerate(reversed(incidents), 1):
+            ts = rec.get("timestamp", "")
+            party = rec.get("party", "unclear")
+            icon = PARTY_COLORS.get(party, "⚪")
+            st.markdown(f"`#{n-i+1}` {icon} {party_labels.get(party,'?')} · {ts}")
 
 
 # ── INPUT SECTION ──────────────────────────────────────────────────────────────
@@ -302,6 +375,16 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
     liability = compute_liability(final, police_text, vehicle_text, conflict_score)
 
+    # ── STORE RESULT ─────────────────────────────────────────────────────────
+    st.session_state.incidents.append({
+        "party":               liability["party"],
+        "root_cause":          final.get("root_cause", "unclear"),
+        "risk_level":          final.get("risk_level", "low"),
+        "conflict_score":      conflict_score,
+        "liability_confidence": liability["confidence"],
+        "timestamp":           datetime.now().strftime("%H:%M:%S"),
+    })
+
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
         "collision_type": "Collision Type", "risk_level": "Risk Level",
@@ -309,7 +392,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     }
     conflict_fields = {c[1] for c in conflicts}
 
-    # ── SOURCE COMPARISON ───────────────────────────────────────────────────────
+    # ── SOURCE COMPARISON ────────────────────────────────────────────────────
     st.divider()
     st.subheader("🔎 Source Comparison")
 
@@ -335,7 +418,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         row[2].markdown(d2)
         row[3].markdown(status)
 
-    # ── CONFLICT SCORE ──────────────────────────────────────────────────────────
+    # ── CONFLICT SCORE ───────────────────────────────────────────────────────
     st.divider()
     score_label = {0: "✅ No Conflict", 1: "🟡 Minor Differences", 2: "🔴 Major Conflict"}
     st.subheader(f"Conflict Score: {conflict_score}/2 — {score_label[conflict_score]}")
@@ -349,7 +432,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
             for r in all_rules:
                 st.warning(r, icon=None)
 
-    # ── FINAL DECISION ──────────────────────────────────────────────────────────
+    # ── FINAL DECISION ───────────────────────────────────────────────────────
     st.divider()
     if conflict_score == 2:
         st.error("🚨 **REQUIRES HUMAN REVIEW** — Major conflict between sources. Automated decision withheld.")
@@ -371,7 +454,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     )
     st.info(final.get("reasoning", ""))
 
-    # ── LIABILITY ASSESSMENT ────────────────────────────────────────────────────
+    # ── LIABILITY ASSESSMENT ─────────────────────────────────────────────────
     st.divider()
     st.subheader("⚖️ Liability Assessment")
 
@@ -379,24 +462,19 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     lib_conf = int(liability["confidence"] * 100)
     lib_label = LIABILITY_PARTIES.get(party, "❓ Unclear")
 
-    # Party badge
     if party == "av":
         st.error(f"**Attributed Party: {lib_label}**")
-    elif party == "human":
-        st.warning(f"**Attributed Party: {lib_label}**")
-    elif party == "shared":
+    elif party in ("human", "shared"):
         st.warning(f"**Attributed Party: {lib_label}**")
     else:
         st.info(f"**Attributed Party: {lib_label}**")
 
     la1, la2 = st.columns([1, 3])
     la1.metric(
-        "Liability Confidence",
-        f"{lib_conf}%",
+        "Liability Confidence", f"{lib_conf}%",
         delta=f"-{int({1:12,2:25}.get(conflict_score,0))}% conflict penalty" if conflict_score > 0 else None,
         delta_color="inverse",
     )
-
     with la2:
         if lib_conf < 50:
             st.warning(
@@ -405,45 +483,30 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
                 icon=None,
             )
         elif lib_conf < 70:
-            st.info(
-                f"ℹ️ Moderate confidence ({lib_conf}%). Further review is recommended before acting on this determination."
-            )
+            st.info(f"ℹ️ Moderate confidence ({lib_conf}%). Further review is recommended.")
         else:
             st.success(f"Confidence is sufficient ({lib_conf}%) for preliminary review purposes.")
 
     st.markdown("**Liability Reasoning**")
     st.info(liability["reasoning"])
 
-    if liability["rules_fired"]:
-        with st.expander("📐 Liability Rules Triggered"):
+    with st.expander("📐 Liability Rules Triggered"):
+        if liability["rules_fired"]:
             for r in liability["rules_fired"]:
                 st.markdown(f"- {r}")
-    else:
-        with st.expander("📐 Liability Rules Triggered"):
+        else:
             st.markdown("_No specific liability rules matched. Defaulting to unclear._")
 
     if party == "unclear" or lib_conf < 50:
-        st.error(
-            "🔍 **Recommended Action:** Refer to a qualified accident reconstructionist and legal counsel "
-            "before making any liability or coverage determination."
-        )
+        st.error("🔍 **Recommended Action:** Refer to a qualified accident reconstructionist and legal counsel before making any liability or coverage determination.")
     elif party == "shared":
-        st.warning(
-            "📋 **Recommended Action:** Conduct joint review with AV manufacturer and human driver's "
-            "insurer to apportion shared liability percentages."
-        )
+        st.warning("📋 **Recommended Action:** Conduct joint review with AV manufacturer and human driver's insurer to apportion shared liability percentages.")
     elif party == "av":
-        st.error(
-            "📋 **Recommended Action:** Escalate to AV system manufacturer for root cause analysis "
-            "of the autonomous stack. Preserve all telemetry logs immediately."
-        )
+        st.error("📋 **Recommended Action:** Escalate to AV system manufacturer for root cause analysis of the autonomous stack. Preserve all telemetry logs immediately.")
     else:
-        st.warning(
-            "📋 **Recommended Action:** Review human driver's actions and applicable traffic law "
-            "before finalising liability determination."
-        )
+        st.warning("📋 **Recommended Action:** Review human driver's actions and applicable traffic law before finalising liability determination.")
 
-    # ── RAW AI OUTPUTS ──────────────────────────────────────────────────────────
+    # ── RAW AI OUTPUTS ───────────────────────────────────────────────────────
     st.divider()
     with st.expander("📄 Raw AI Outputs"):
         rc1, rc2 = st.columns(2)
@@ -453,3 +516,5 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         with rc2:
             st.markdown("**🖥 Vehicle Report (AI)**")
             st.json(vehicle_raw)
+
+    st.rerun()
