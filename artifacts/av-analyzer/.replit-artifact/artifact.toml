@@ -1,0 +1,21 @@
+kind = "web"
+previewPath = "/"
+title = "AV Incident Analyzer"
+version = "1.0.0"
+id = "artifacts/av-analyzer"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 5000
+
+[services.development]
+run = "streamlit run artifacts/av-analyzer/app.py --server.port 5000 --server.address 0.0.0.0 --server.headless true"
+
+[services.env]
+PORT = "5000"
