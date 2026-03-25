@@ -222,6 +222,93 @@ def compute_liability(final: dict, police_text: str, vehicle_text: str, conflict
     }
 
 
+def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int) -> dict:
+    """Rule-based operational decision flags."""
+    party      = liability.get("party", "unclear")
+    risk_level = final.get("risk_level", "low")
+    lib_conf   = liability.get("confidence", 0)
+
+    requires_human_review    = conflict_score >= 1 or party == "unclear" or lib_conf < 0.50
+    regulatory_report_required = risk_level == "high"
+    legal_review_flag         = party in ("av", "shared")
+
+    triggered = []
+    if conflict_score >= 1:
+        triggered.append(f"Conflict score {conflict_score} ≥ 1 → human review required")
+    if party == "unclear":
+        triggered.append("Liability is unclear → human review required")
+    if lib_conf < 0.50:
+        triggered.append(f"Liability confidence {int(lib_conf*100)}% < 50% → human review required")
+    if risk_level == "high":
+        triggered.append("Risk level is high → regulatory report required")
+    if party in ("av", "shared"):
+        triggered.append(f"Liability attributed to '{party}' → legal review flagged")
+
+    return {
+        "requires_human_review":     requires_human_review,
+        "regulatory_report_required": regulatory_report_required,
+        "legal_review_flag":          legal_review_flag,
+        "rules_triggered":            triggered,
+    }
+
+
+def generate_report_draft(
+    client: openai.OpenAI,
+    police_text: str,
+    vehicle_text: str,
+    final: dict,
+    liability: dict,
+    workflow: dict,
+) -> str:
+    """Ask OpenAI to produce a structured incident report draft."""
+    party_label = LIABILITY_PARTIES.get(liability["party"], "Unclear")
+    lib_conf_pct = int(liability["confidence"] * 100)
+    flags = []
+    if workflow["requires_human_review"]:
+        flags.append("Human review required")
+    if workflow["regulatory_report_required"]:
+        flags.append("Regulatory report required")
+    if workflow["legal_review_flag"]:
+        flags.append("Legal review flagged")
+    flags_str = "; ".join(flags) if flags else "None"
+
+    prompt = f"""You are a professional AV safety investigator writing a formal incident report.
+Based on the following investigation data, write a structured incident report draft.
+
+--- POLICE REPORT ---
+{police_text}
+
+--- VEHICLE SYSTEM REPORT ---
+{vehicle_text}
+
+--- ANALYSIS RESULTS ---
+Collision Type: {final.get('collision_type', 'Unknown')}
+Risk Level: {final.get('risk_level', 'Unknown')}
+Root Cause: {final.get('root_cause', 'Unknown')}
+AI Reasoning: {final.get('reasoning', '')}
+Liability Party: {party_label}
+Liability Confidence: {lib_conf_pct}%
+Liability Reasoning: {liability.get('reasoning', '')}
+Compliance Flags: {flags_str}
+
+Write the report with these exact sections:
+1. INCIDENT SUMMARY (2-3 sentences)
+2. KEY FACTS (bullet list)
+3. ROOT CAUSE ANALYSIS (1-2 sentences)
+4. LIABILITY ASSESSMENT (2-3 sentences including confidence level)
+5. COMPLIANCE & NEXT STEPS (bullet list based on flags)
+6. INVESTIGATOR NOTE (one sentence on whether further review is required)
+
+Use professional, neutral language appropriate for legal and insurance review."""
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.3,
+    )
+    return response.choices[0].message.content.strip()
+
+
 def compute_insights(incidents: list) -> dict:
     n = len(incidents)
     if n == 0:
@@ -374,6 +461,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
     liability = compute_liability(final, police_text, vehicle_text, conflict_score)
+    workflow  = compute_workflow_decisions(final, liability, conflict_score)
 
     # ── STORE RESULT ─────────────────────────────────────────────────────────
     st.session_state.incidents.append({
@@ -505,6 +593,77 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         st.error("📋 **Recommended Action:** Escalate to AV system manufacturer for root cause analysis of the autonomous stack. Preserve all telemetry logs immediately.")
     else:
         st.warning("📋 **Recommended Action:** Review human driver's actions and applicable traffic law before finalising liability determination.")
+
+    # ── ACTION & WORKFLOW LAYER ──────────────────────────────────────────────
+    st.divider()
+    st.subheader("🔁 Action & Workflow Layer")
+
+    # Decision Output
+    st.markdown("#### Decision Output")
+    d1, d2, d3 = st.columns(3)
+
+    def flag_display(col, label, value, active_color="error", inactive_color="success"):
+        if value:
+            col.error(f"🔴 **{label}**\n\nYES — action required")
+        else:
+            col.success(f"🟢 **{label}**\n\nNo action needed")
+
+    flag_display(d1, "Requires Human Review",      workflow["requires_human_review"])
+    flag_display(d2, "Regulatory Report Required", workflow["regulatory_report_required"])
+    flag_display(d3, "Legal Review Flagged",        workflow["legal_review_flag"])
+
+    with st.expander("📐 Decision Rules Triggered"):
+        if workflow["rules_triggered"]:
+            for r in workflow["rules_triggered"]:
+                st.markdown(f"- {r}")
+        else:
+            st.markdown("_No workflow rules triggered. Case can proceed automatically._")
+
+    # Recommended Actions
+    st.markdown("#### Recommended Actions")
+    actions = []
+    if workflow["requires_human_review"]:
+        actions.append(("🧑‍💼", "Escalate to Safety Review",
+            "Assign this case to a qualified human safety investigator before any further decisions are made."))
+    if workflow["regulatory_report_required"]:
+        actions.append(("📋", "Prepare Regulatory Report",
+            "A high-risk incident has been detected. Prepare and file an incident report in accordance with applicable AV safety regulations (e.g. NHTSA SGO 2016-01 or equivalent)."))
+    if workflow["legal_review_flag"]:
+        actions.append(("⚖️", "Flag for Legal Review",
+            "Liability has been attributed to the autonomous system or is shared. Preserve all system logs, sensor data, and communications. Notify legal counsel immediately."))
+    if not actions:
+        actions.append(("✅", "No Immediate Escalation Required",
+            "All automated checks passed. File the case in the incident log and monitor for any follow-up from involved parties."))
+
+    for icon, title, desc in actions:
+        with st.container(border=True):
+            st.markdown(f"**{icon} {title}**")
+            st.markdown(desc)
+
+    # Report Draft
+    st.divider()
+    st.subheader("📄 Generated Report Draft")
+    with st.spinner("Generating structured incident report..."):
+        try:
+            report_text = generate_report_draft(
+                client, police_text, vehicle_text, final, liability, workflow
+            )
+        except Exception as e:
+            report_text = f"Report generation failed: {e}"
+
+    st.text_area(
+        "report_draft_output",
+        label_visibility="collapsed",
+        value=report_text,
+        height=420,
+        key="report_output",
+    )
+    st.download_button(
+        label="⬇️ Download Report Draft (.txt)",
+        data=report_text,
+        file_name=f"av_incident_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt",
+        mime="text/plain",
+    )
 
     # ── RAW AI OUTPUTS ───────────────────────────────────────────────────────
     st.divider()
