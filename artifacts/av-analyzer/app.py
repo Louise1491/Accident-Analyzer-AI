@@ -463,15 +463,55 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     liability = compute_liability(final, police_text, vehicle_text, conflict_score)
     workflow  = compute_workflow_decisions(final, liability, conflict_score)
 
-    # ── STORE RESULT ─────────────────────────────────────────────────────────
+    with st.spinner("Generating incident report draft..."):
+        try:
+            report_text = generate_report_draft(
+                client, police_text, vehicle_text, final, liability, workflow
+            )
+        except Exception as e:
+            report_text = f"Report generation failed: {e}"
+
+    # ── STORE ALL RESULTS IN SESSION STATE ───────────────────────────────────
     st.session_state.incidents.append({
-        "party":               liability["party"],
-        "root_cause":          final.get("root_cause", "unclear"),
-        "risk_level":          final.get("risk_level", "low"),
-        "conflict_score":      conflict_score,
+        "party":                liability["party"],
+        "root_cause":           final.get("root_cause", "unclear"),
+        "risk_level":           final.get("risk_level", "low"),
+        "conflict_score":       conflict_score,
         "liability_confidence": liability["confidence"],
-        "timestamp":           datetime.now().strftime("%H:%M:%S"),
+        "timestamp":            datetime.now().strftime("%H:%M:%S"),
     })
+    st.session_state.last_result = {
+        "police_raw":    police_raw,
+        "vehicle_raw":   vehicle_raw,
+        "police_adj":    police_adj,
+        "vehicle_adj":   vehicle_adj,
+        "police_rules":  police_rules,
+        "vehicle_rules": vehicle_rules,
+        "final_rules":   final_rules,
+        "conflict_score": conflict_score,
+        "conflicts":     conflicts,
+        "final":         final,
+        "liability":     liability,
+        "workflow":      workflow,
+        "report_text":   report_text,
+    }
+
+# ── RESULTS (rendered from session state — persists across reruns) ──────────
+if "last_result" in st.session_state:
+    r = st.session_state.last_result
+    police_raw    = r["police_raw"]
+    vehicle_raw   = r["vehicle_raw"]
+    police_adj    = r["police_adj"]
+    vehicle_adj   = r["vehicle_adj"]
+    police_rules  = r["police_rules"]
+    vehicle_rules = r["vehicle_rules"]
+    final_rules   = r["final_rules"]
+    conflict_score = r["conflict_score"]
+    conflicts     = r["conflicts"]
+    final         = r["final"]
+    liability     = r["liability"]
+    workflow      = r["workflow"]
+    report_text   = r["report_text"]
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -517,8 +557,8 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     all_rules = list(dict.fromkeys(police_rules + vehicle_rules + final_rules))
     if all_rules:
         with st.expander("⚡ Policy Rule Overrides Applied", expanded=True):
-            for r in all_rules:
-                st.warning(r, icon=None)
+            for rule in all_rules:
+                st.warning(rule, icon=None)
 
     # ── FINAL DECISION ───────────────────────────────────────────────────────
     st.divider()
@@ -580,8 +620,8 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
 
     with st.expander("📐 Liability Rules Triggered"):
         if liability["rules_fired"]:
-            for r in liability["rules_fired"]:
-                st.markdown(f"- {r}")
+            for rule in liability["rules_fired"]:
+                st.markdown(f"- {rule}")
         else:
             st.markdown("_No specific liability rules matched. Defaulting to unclear._")
 
@@ -598,11 +638,10 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     st.divider()
     st.subheader("🔁 Action & Workflow Layer")
 
-    # Decision Output
     st.markdown("#### Decision Output")
     d1, d2, d3 = st.columns(3)
 
-    def flag_display(col, label, value, active_color="error", inactive_color="success"):
+    def flag_display(col, label, value):
         if value:
             col.error(f"🔴 **{label}**\n\nYES — action required")
         else:
@@ -614,12 +653,11 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
 
     with st.expander("📐 Decision Rules Triggered"):
         if workflow["rules_triggered"]:
-            for r in workflow["rules_triggered"]:
-                st.markdown(f"- {r}")
+            for rule in workflow["rules_triggered"]:
+                st.markdown(f"- {rule}")
         else:
             st.markdown("_No workflow rules triggered. Case can proceed automatically._")
 
-    # Recommended Actions
     st.markdown("#### Recommended Actions")
     actions = []
     if workflow["requires_human_review"]:
@@ -640,17 +678,9 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
             st.markdown(f"**{icon} {title}**")
             st.markdown(desc)
 
-    # Report Draft
+    # ── REPORT DRAFT ─────────────────────────────────────────────────────────
     st.divider()
     st.subheader("📄 Generated Report Draft")
-    with st.spinner("Generating structured incident report..."):
-        try:
-            report_text = generate_report_draft(
-                client, police_text, vehicle_text, final, liability, workflow
-            )
-        except Exception as e:
-            report_text = f"Report generation failed: {e}"
-
     st.text_area(
         "report_draft_output",
         label_visibility="collapsed",
@@ -675,5 +705,3 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         with rc2:
             st.markdown("**🖥 Vehicle Report (AI)**")
             st.json(vehicle_raw)
-
-    st.rerun()
