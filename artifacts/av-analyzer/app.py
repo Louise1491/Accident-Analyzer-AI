@@ -540,6 +540,49 @@ def compute_uncertainty(
     }
 
 
+def _find_evidence(text: str, keywords: list[str], max_quotes: int = 2) -> list[str]:
+    """
+    Return up to max_quotes sentences from *text* that contain any of *keywords*.
+    Case-insensitive. Splits on sentence-ending punctuation or newlines.
+    """
+    if not text or not text.strip():
+        return []
+    import re as _re
+    sentences = _re.split(r"(?<=[.!?])\s+|\n+", text.strip())
+    seen:  set[str] = set()
+    found: list[str] = []
+    for kw in keywords:
+        kw_lower = kw.lower()
+        for raw in sentences:
+            sent = raw.strip()
+            if not sent:
+                continue
+            if kw_lower in sent.lower() and sent not in seen:
+                found.append(sent)
+                seen.add(sent)
+                if len(found) >= max_quotes:
+                    return found
+    return found
+
+
+def _evidence_for_step(
+    police_text: str,
+    vehicle_text: str,
+    keywords: list[str],
+    max_each: int = 2,
+) -> list[dict]:
+    """
+    Build an evidence list for a trace step by searching both source texts.
+    Returns [{source, quote}, ...].
+    """
+    result: list[dict] = []
+    for quote in _find_evidence(police_text, keywords, max_each):
+        result.append({"source": "Police Report", "quote": quote})
+    for quote in _find_evidence(vehicle_text, keywords, max_each):
+        result.append({"source": "Vehicle Report", "quote": quote})
+    return result
+
+
 def build_decision_trace(
     final: dict,
     liability: dict,
@@ -551,9 +594,11 @@ def build_decision_trace(
 ) -> list[dict]:
     """
     Build a step-by-step reasoning chain from observed facts → liability conclusion.
-    Returns a list of {step, label, detail, icon} dicts.
+    Each step now carries an `evidence` list of {source, quote} dicts drawn
+    directly from the police and vehicle-system reports.
+    Returns a list of {step, label, detail, icon, evidence} dicts.
     """
-    combined = (police_text + " " + vehicle_text).lower()
+    combined  = (police_text + " " + vehicle_text).lower()
     party      = liability.get("party", "unclear")
     root_cause = final.get("root_cause", "unknown")
     risk_level = final.get("risk_level", "low")
@@ -562,121 +607,198 @@ def build_decision_trace(
 
     trace = []
 
-    # Step 1 — incident type
+    # ── Step 1 — Incident Classification ────────────────────────────────────
+    collision_kws = [collision, "collision", "impact", "struck", "crash", "accident", "incident"]
     trace.append({
         "step": 1, "icon": "🚗",
         "label": "Incident Classification",
         "detail": f"Collision categorized as **{collision.capitalize()}** based on combined source analysis.",
+        "evidence": _evidence_for_step(police_text, vehicle_text, collision_kws),
     })
 
-    # Step 2 — mode of operation
-    av_mode_signals = ["autonomous mode", "self-driving", "autopilot", "driverless", "av was operating"]
-    if any(k in combined for k in av_mode_signals):
+    # ── Step 2 — Vehicle Operating Mode ─────────────────────────────────────
+    av_mode_kws = ["autonomous mode", "self-driving", "autopilot", "driverless", "av was operating",
+                   "autonomous vehicle", "fully autonomous", "semi-autonomous"]
+    if any(k in combined for k in av_mode_kws):
         mode_note = "Vehicle confirmed operating in **autonomous mode** at time of incident."
     else:
         mode_note = "Vehicle operating mode not explicitly confirmed — assumed autonomous based on context."
-    trace.append({"step": 2, "icon": "⚙️", "label": "Vehicle Operating Mode", "detail": mode_note})
+    trace.append({
+        "step": 2, "icon": "⚙️",
+        "label": "Vehicle Operating Mode",
+        "detail": mode_note,
+        "evidence": _evidence_for_step(police_text, vehicle_text, av_mode_kws),
+    })
 
-    # Step 3 — alert / warning system
-    no_alert = any(k in combined for k in [
-        "no warning", "no alert", "gave no warning", "no notification",
-        "did not warn", "failed to alert", "no collision warning"
-    ])
-    alert_issued = any(k in combined for k in [
-        "warning issued", "alert triggered", "collision warning", "buzzer", "beep", "alarm"
-    ])
+    # ── Step 3 — Alert / Warning System ─────────────────────────────────────
+    no_alert_kws   = ["no warning", "no alert", "gave no warning", "no notification",
+                      "did not warn", "failed to alert", "no collision warning"]
+    alert_kws      = ["warning issued", "alert triggered", "collision warning",
+                      "buzzer", "beep", "alarm", "warning", "alert"]
+    no_alert      = any(k in combined for k in no_alert_kws)
+    alert_issued  = any(k in combined for k in alert_kws)
+    # evidence: search the no-alert phrase first; fall back to alert keywords
+    alert_ev_kws  = no_alert_kws if no_alert else alert_kws
     if no_alert:
-        trace.append({"step": 3, "icon": "🔕", "label": "Alert System Check",
-                      "detail": "Evidence indicates **no warning or alert was issued** to occupants or external parties before impact."})
+        alert_detail = "Evidence indicates **no warning or alert was issued** to occupants or external parties before impact."
+        alert_icon   = "🔕"
     elif alert_issued:
-        trace.append({"step": 3, "icon": "🔔", "label": "Alert System Check",
-                      "detail": "An alert or warning was issued prior to impact, suggesting the system detected the hazard."})
+        alert_detail = "An alert or warning was issued prior to impact, suggesting the system detected the hazard."
+        alert_icon   = "🔔"
     else:
-        trace.append({"step": 3, "icon": "❓", "label": "Alert System Check",
-                      "detail": "Alert system status could not be determined from available reports."})
+        alert_detail = "Alert system status could not be determined from available reports."
+        alert_icon   = "❓"
+        alert_ev_kws = ["warning", "alert", "notification", "alarm"]
+    trace.append({
+        "step": 3, "icon": alert_icon,
+        "label": "Alert System Check",
+        "detail": alert_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, alert_ev_kws),
+    })
 
-    # Step 4 — sensor / perception status
-    perception_ok = any(k in combined for k in [
-        "detected", "lidar detected", "radar detected", "camera detected", "sensor detected",
-        "identified", "saw the", "flagged"
-    ])
-    perception_fail = any(k in combined for k in [
-        "failed to detect", "did not detect", "sensor failure", "missed", "blind spot",
-        "lidar failed", "radar failed", "camera failed"
-    ])
+    # ── Step 4 — Sensor / Perception Status ─────────────────────────────────
+    perception_fail_kws = ["failed to detect", "did not detect", "sensor failure", "missed",
+                           "blind spot", "lidar failed", "radar failed", "camera failed"]
+    perception_ok_kws   = ["detected", "lidar detected", "radar detected", "camera detected",
+                           "sensor detected", "identified", "saw the", "flagged"]
+    perception_fail = any(k in combined for k in perception_fail_kws)
+    perception_ok   = any(k in combined for k in perception_ok_kws)
     if perception_fail:
-        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
-                      "detail": "Sensor/perception layer **failed to detect** the hazard, indicating a fundamental input failure."})
+        perc_detail = "Sensor/perception layer **failed to detect** the hazard, indicating a fundamental input failure."
+        perc_ev_kws = perception_fail_kws
     elif perception_ok:
-        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
-                      "detail": "Sensors **successfully detected** the hazard before impact — perception layer functioned."})
+        perc_detail = "Sensors **successfully detected** the hazard before impact — perception layer functioned."
+        perc_ev_kws = perception_ok_kws
     else:
-        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
-                      "detail": "Perception layer status inconclusive from available evidence."})
+        perc_detail = "Perception layer status inconclusive from available evidence."
+        perc_ev_kws = perception_fail_kws + perception_ok_kws
+    trace.append({
+        "step": 4, "icon": "👁️",
+        "label": "Perception Layer",
+        "detail": perc_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, perc_ev_kws),
+    })
 
-    # Step 5 — response / planning status
-    response_fail = any(k in combined for k in [
-        "failed to brake", "did not brake", "failed to stop", "no response",
-        "failed to respond", "latency", "delayed", "insufficient braking", "planning failure"
-    ])
-    response_ok = any(k in combined for k in [
-        "braked", "brake applied", "emergency brake activated", "decelerated", "responded"
-    ])
+    # ── Step 5 — Planning & Control Response ────────────────────────────────
+    resp_fail_kws = ["failed to brake", "did not brake", "failed to stop", "no response",
+                     "failed to respond", "latency", "delayed", "insufficient braking",
+                     "planning failure", "did not respond"]
+    resp_ok_kws   = ["braked", "brake applied", "emergency brake activated",
+                     "decelerated", "responded", "evasive action"]
+    response_fail = any(k in combined for k in resp_fail_kws)
+    response_ok   = any(k in combined for k in resp_ok_kws)
     if response_fail:
-        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
-                      "detail": "Planning/control layer **failed to execute** an adequate response despite available time or data."})
+        resp_detail = "Planning/control layer **failed to execute** an adequate response despite available time or data."
+        resp_ev_kws = resp_fail_kws
     elif response_ok:
-        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
-                      "detail": "System attempted a response (e.g. braking), but execution was **insufficient to prevent impact**."})
+        resp_detail = "System attempted a response (e.g. braking), but execution was **insufficient to prevent impact**."
+        resp_ev_kws = resp_ok_kws
     else:
-        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
-                      "detail": "Planning/control layer response could not be confirmed from available evidence."})
+        resp_detail = "Planning/control layer response could not be confirmed from available evidence."
+        resp_ev_kws = resp_fail_kws + resp_ok_kws
+    trace.append({
+        "step": 5, "icon": "🧠",
+        "label": "Planning & Control Response",
+        "detail": resp_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, resp_ev_kws),
+    })
 
-    # Step 6 — root cause
+    # ── Step 6 — Root Cause Determination ───────────────────────────────────
+    rc_kw_map = {
+        "perception":  ["sensor", "lidar", "radar", "camera", "detect", "missed", "blind spot",
+                        "failed to detect", "perception"],
+        "planning":    ["planning", "response", "brake", "decelerate", "decision", "latency",
+                        "insufficient", "failed to stop", "failed to respond"],
+        "human":       ["driver", "pedestrian", "cyclist", "jaywalking", "ran red", "speeding",
+                        "intoxicated", "darted", "sudden", "wrong lane", "human"],
+        "environment": ["rain", "fog", "wet", "visibility", "glare", "ice", "snow",
+                        "dark", "night", "lighting", "road debris"],
+    }
     rc_detail = {
         "perception":   "Root cause attributed to **perception failure** — system did not adequately sense the environment.",
         "planning":     "Root cause attributed to **planning failure** — system sensed the hazard but chose an inadequate action.",
         "human":        "Root cause attributed to **human behaviour** — driver or third-party actions directly caused or contributed to the incident.",
         "environment":  "Root cause attributed to **environmental factors** — conditions (road, weather, visibility) contributed beyond system design limits.",
     }.get(root_cause, f"Root cause classified as **{root_cause}**.")
-    trace.append({"step": 6, "icon": "🔍", "label": "Root Cause Determination", "detail": rc_detail})
+    rc_ev_kws = rc_kw_map.get(root_cause, [root_cause])
+    trace.append({
+        "step": 6, "icon": "🔍",
+        "label": "Root Cause Determination",
+        "detail": rc_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, rc_ev_kws),
+    })
 
-    # Step 7 — risk level
+    # ── Step 7 — Risk Level Assessment ──────────────────────────────────────
+    risk_kws = {
+        "high":   ["fatal", "killed", "serious injury", "pedestrian", "severe", "critical",
+                   "hospitalized", "life-threatening"],
+        "medium": ["injury", "injured", "moderate", "pedestrian", "minor collision", "harm"],
+        "low":    ["no injury", "minor damage", "property damage", "low speed", "slow"],
+    }.get(risk_level, ["risk", "severity", "harm", "damage"])
     risk_detail = {
-        "high":   f"Risk assessed as **HIGH** — severity of outcome and/or involvement of vulnerable road users demands urgent action.",
-        "medium": f"Risk assessed as **MEDIUM** — incident involves moderate harm potential or pedestrian proximity.",
-        "low":    f"Risk assessed as **LOW** — limited harm observed; standard investigative procedures apply.",
+        "high":   "Risk assessed as **HIGH** — severity of outcome and/or involvement of vulnerable road users demands urgent action.",
+        "medium": "Risk assessed as **MEDIUM** — incident involves moderate harm potential or pedestrian proximity.",
+        "low":    "Risk assessed as **LOW** — limited harm observed; standard investigative procedures apply.",
     }.get(risk_level, f"Risk level: **{risk_level}**.")
-    trace.append({"step": 7, "icon": "⚠️", "label": "Risk Level Assessment", "detail": risk_detail})
+    trace.append({
+        "step": 7, "icon": "⚠️",
+        "label": "Risk Level Assessment",
+        "detail": risk_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, risk_kws),
+    })
 
-    # Step 8 — policy rules
+    # ── Step 8 — Policy Rule Overrides ───────────────────────────────────────
+    # Evidence: search for the trigger keywords of any fired rules
+    policy_ev_kws = ["pedestrian", "drag", "run over", "secondary impact", "hazard detected",
+                     "no response", "speed", "alcohol"]
     if all_policy_rules:
         rules_str = "; ".join(all_policy_rules[:3])
-        trace.append({"step": 8, "icon": "📏", "label": "Policy Rule Overrides",
-                      "detail": f"The following policy rules modified the raw AI output: {rules_str}"})
+        policy_detail = f"The following policy rules modified the raw AI output: {rules_str}"
     else:
-        trace.append({"step": 8, "icon": "📏", "label": "Policy Rule Overrides",
-                      "detail": "No policy overrides were triggered — raw AI output accepted as-is."})
+        policy_detail = "No policy overrides were triggered — raw AI output accepted as-is."
+        policy_ev_kws = []
+    trace.append({
+        "step": 8, "icon": "📏",
+        "label": "Policy Rule Overrides",
+        "detail": policy_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, policy_ev_kws) if policy_ev_kws else [],
+    })
 
-    # Step 9 — conflict
+    # ── Step 9 — Source Conflict Assessment ─────────────────────────────────
     conflict_detail = {
         0: "Sources **fully agree** — no conflict detected. High confidence in merged output.",
         1: "Sources show **minor discrepancies** — confidence reduced by 10%. Human review recommended.",
         2: "Sources show **major conflict** — confidence significantly reduced. Automated decision withheld.",
     }.get(conflict_score, "")
-    trace.append({"step": 9, "icon": "⚖️", "label": "Source Conflict Assessment", "detail": conflict_detail})
+    # Evidence: for conflict, surface quotes from each source about the key contested fields
+    conflict_ev_kws = ["speed", "fault", "braked", "warning", "detected", "impact", "cause"]
+    trace.append({
+        "step": 9, "icon": "⚖️",
+        "label": "Source Conflict Assessment",
+        "detail": conflict_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, conflict_ev_kws) if conflict_score > 0 else [],
+    })
 
-    # Step 10 — liability rules fired
+    # ── Step 10 — Liability Rules Matched ────────────────────────────────────
     rules_fired = liability.get("rules_fired", [])
+    # Derive evidence keywords from the rule names themselves
+    rule_ev_kws: list[str] = []
+    for r in rules_fired:
+        rule_ev_kws += r.lower().split()
+    rule_ev_kws = [w for w in rule_ev_kws if len(w) > 4]   # filter short stop-words
     if rules_fired:
         fired_str = "; ".join(rules_fired)
-        trace.append({"step": 10, "icon": "📐", "label": "Liability Rules Matched",
-                      "detail": f"Triggered: {fired_str}"})
+        rule_detail = f"Triggered: {fired_str}"
     else:
-        trace.append({"step": 10, "icon": "📐", "label": "Liability Rules Matched",
-                      "detail": "No specific liability rules matched — defaulting to unclear."})
+        rule_detail = "No specific liability rules matched — defaulting to unclear."
+    trace.append({
+        "step": 10, "icon": "📐",
+        "label": "Liability Rules Matched",
+        "detail": rule_detail,
+        "evidence": _evidence_for_step(police_text, vehicle_text, rule_ev_kws) if rule_ev_kws else [],
+    })
 
-    # Step 11 — consistency validation
+    # ── Step 11 — Consistency Validation ────────────────────────────────────
     if validation:
         if validation["is_consistent"]:
             val_icon   = "✅"
@@ -684,6 +806,7 @@ def build_decision_trace(
                 "All intermediate outputs are **logically consistent** — root cause, "
                 "liability party, and detected signals are fully aligned. No corrections needed."
             )
+            val_ev_kws: list[str] = []
         else:
             corrections_str = " | ".join(validation["resolution_notes"]) if validation["resolution_notes"] else "None"
             val_detail = (
@@ -692,17 +815,36 @@ def build_decision_trace(
                 f"Confidence adjusted accordingly."
             )
             val_icon = "⚠️" if validation["severity"] == "adjusted" else "🔴"
+            # Surface evidence related to the contradiction topics
+            val_ev_kws = ["confidence", "liability", "root cause", "risk", "perception",
+                          "planning", "human", "unclear"]
         trace.append({
-            "step": 11, "icon": val_icon, "label": "Consistency Validation",
+            "step": 11, "icon": val_icon,
+            "label": "Consistency Validation",
             "detail": val_detail,
+            "evidence": _evidence_for_step(police_text, vehicle_text, val_ev_kws),
         })
     else:
-        trace.append({"step": 11, "icon": "✅", "label": "Consistency Validation",
-                      "detail": "Consistency check not performed."})
+        trace.append({
+            "step": 11, "icon": "✅",
+            "label": "Consistency Validation",
+            "detail": "Consistency check not performed.",
+            "evidence": [],
+        })
 
-    # Step 12 — conclusion
-    party_labels = {"av": "Autonomous System", "human": "Human Driver",
-                    "shared": "Shared Responsibility", "unclear": "Unclear — Requires Investigation"}
+    # ── Step 12 — Liability Conclusion ───────────────────────────────────────
+    party_labels = {
+        "av":     "Autonomous System",
+        "human":  "Human Driver",
+        "shared": "Shared Responsibility",
+        "unclear": "Unclear — Requires Investigation",
+    }
+    liability_ev_kws = {
+        "av":      ["av", "autonomous", "system", "sensor", "failed to", "perception", "planning"],
+        "human":   ["driver", "pedestrian", "cyclist", "fault", "negligence", "human"],
+        "shared":  ["shared", "both", "contributed", "partial", "partially"],
+        "unclear": ["unclear", "undetermined", "conflicting", "insufficient", "could not"],
+    }.get(party, ["liability", "fault", "cause"])
     trace.append({
         "step": 12, "icon": "🎯",
         "label": "Liability Conclusion",
@@ -712,6 +854,7 @@ def build_decision_trace(
                "Further review recommended." if conf_pct < 70 else
                "Confidence sufficient for preliminary determination.")
         ),
+        "evidence": _evidence_for_step(police_text, vehicle_text, liability_ev_kws),
     })
 
     return trace
@@ -1363,6 +1506,43 @@ if "last_result" in st.session_state:
                 )
                 col_body.markdown(f"**{item['label']}**")
                 col_body.markdown(item["detail"])
+
+                evidence = item.get("evidence", [])
+                if evidence:
+                    SOURCE_STYLES = {
+                        "Police Report":  ("🚔", "#1a4f8a", "#e8f0fb"),
+                        "Vehicle Report": ("🤖", "#6b3a9e", "#f3eeff"),
+                    }
+                    ev_html_parts = []
+                    for ev in evidence:
+                        src   = ev["source"]
+                        quote = ev["quote"].strip().rstrip(".")
+                        icon, fg, bg = SOURCE_STYLES.get(src, ("📄", "#444", "#f5f5f5"))
+                        badge = (
+                            f"<span style='display:inline-block;background:{bg};color:{fg};"
+                            f"border:1px solid {fg};border-radius:4px;padding:2px 7px;"
+                            f"font-size:0.72rem;font-weight:600;margin-right:4px;white-space:nowrap'>"
+                            f"{icon} {src}</span>"
+                        )
+                        ev_html_parts.append(
+                            f"<div style='margin:4px 0 2px 0'>"
+                            f"{badge}"
+                            f"<span style='font-size:0.82rem;color:#444;font-style:italic'>"
+                            f"&ldquo;{quote}&rdquo;</span>"
+                            f"</div>"
+                        )
+                    col_body.markdown(
+                        "<div style='margin-top:6px;border-left:3px solid #ddd;padding-left:8px'>"
+                        + "".join(ev_html_parts)
+                        + "</div>",
+                        unsafe_allow_html=True,
+                    )
+                else:
+                    col_body.markdown(
+                        "<small style='color:#aaa;font-style:italic'>No direct evidence quotes "
+                        "found in source reports for this step.</small>",
+                        unsafe_allow_html=True,
+                    )
 
     with tab_chain:
         st.markdown(
