@@ -252,6 +252,300 @@ def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int
     }
 
 
+def build_decision_trace(
+    final: dict,
+    liability: dict,
+    police_text: str,
+    vehicle_text: str,
+    conflict_score: int,
+    all_policy_rules: list,
+) -> list[dict]:
+    """
+    Build a step-by-step reasoning chain from observed facts → liability conclusion.
+    Returns a list of {step, label, detail, icon} dicts.
+    """
+    combined = (police_text + " " + vehicle_text).lower()
+    party      = liability.get("party", "unclear")
+    root_cause = final.get("root_cause", "unknown")
+    risk_level = final.get("risk_level", "low")
+    collision  = final.get("collision_type", "unknown")
+    conf_pct   = int(liability.get("confidence", 0) * 100)
+
+    trace = []
+
+    # Step 1 — incident type
+    trace.append({
+        "step": 1, "icon": "🚗",
+        "label": "Incident Classification",
+        "detail": f"Collision categorized as **{collision.capitalize()}** based on combined source analysis.",
+    })
+
+    # Step 2 — mode of operation
+    av_mode_signals = ["autonomous mode", "self-driving", "autopilot", "driverless", "av was operating"]
+    if any(k in combined for k in av_mode_signals):
+        mode_note = "Vehicle confirmed operating in **autonomous mode** at time of incident."
+    else:
+        mode_note = "Vehicle operating mode not explicitly confirmed — assumed autonomous based on context."
+    trace.append({"step": 2, "icon": "⚙️", "label": "Vehicle Operating Mode", "detail": mode_note})
+
+    # Step 3 — alert / warning system
+    no_alert = any(k in combined for k in [
+        "no warning", "no alert", "gave no warning", "no notification",
+        "did not warn", "failed to alert", "no collision warning"
+    ])
+    alert_issued = any(k in combined for k in [
+        "warning issued", "alert triggered", "collision warning", "buzzer", "beep", "alarm"
+    ])
+    if no_alert:
+        trace.append({"step": 3, "icon": "🔕", "label": "Alert System Check",
+                      "detail": "Evidence indicates **no warning or alert was issued** to occupants or external parties before impact."})
+    elif alert_issued:
+        trace.append({"step": 3, "icon": "🔔", "label": "Alert System Check",
+                      "detail": "An alert or warning was issued prior to impact, suggesting the system detected the hazard."})
+    else:
+        trace.append({"step": 3, "icon": "❓", "label": "Alert System Check",
+                      "detail": "Alert system status could not be determined from available reports."})
+
+    # Step 4 — sensor / perception status
+    perception_ok = any(k in combined for k in [
+        "detected", "lidar detected", "radar detected", "camera detected", "sensor detected",
+        "identified", "saw the", "flagged"
+    ])
+    perception_fail = any(k in combined for k in [
+        "failed to detect", "did not detect", "sensor failure", "missed", "blind spot",
+        "lidar failed", "radar failed", "camera failed"
+    ])
+    if perception_fail:
+        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
+                      "detail": "Sensor/perception layer **failed to detect** the hazard, indicating a fundamental input failure."})
+    elif perception_ok:
+        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
+                      "detail": "Sensors **successfully detected** the hazard before impact — perception layer functioned."})
+    else:
+        trace.append({"step": 4, "icon": "👁️", "label": "Perception Layer",
+                      "detail": "Perception layer status inconclusive from available evidence."})
+
+    # Step 5 — response / planning status
+    response_fail = any(k in combined for k in [
+        "failed to brake", "did not brake", "failed to stop", "no response",
+        "failed to respond", "latency", "delayed", "insufficient braking", "planning failure"
+    ])
+    response_ok = any(k in combined for k in [
+        "braked", "brake applied", "emergency brake activated", "decelerated", "responded"
+    ])
+    if response_fail:
+        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
+                      "detail": "Planning/control layer **failed to execute** an adequate response despite available time or data."})
+    elif response_ok:
+        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
+                      "detail": "System attempted a response (e.g. braking), but execution was **insufficient to prevent impact**."})
+    else:
+        trace.append({"step": 5, "icon": "🧠", "label": "Planning & Control Response",
+                      "detail": "Planning/control layer response could not be confirmed from available evidence."})
+
+    # Step 6 — root cause
+    rc_detail = {
+        "perception":   "Root cause attributed to **perception failure** — system did not adequately sense the environment.",
+        "planning":     "Root cause attributed to **planning failure** — system sensed the hazard but chose an inadequate action.",
+        "human":        "Root cause attributed to **human behaviour** — driver or third-party actions directly caused or contributed to the incident.",
+        "environment":  "Root cause attributed to **environmental factors** — conditions (road, weather, visibility) contributed beyond system design limits.",
+    }.get(root_cause, f"Root cause classified as **{root_cause}**.")
+    trace.append({"step": 6, "icon": "🔍", "label": "Root Cause Determination", "detail": rc_detail})
+
+    # Step 7 — risk level
+    risk_detail = {
+        "high":   f"Risk assessed as **HIGH** — severity of outcome and/or involvement of vulnerable road users demands urgent action.",
+        "medium": f"Risk assessed as **MEDIUM** — incident involves moderate harm potential or pedestrian proximity.",
+        "low":    f"Risk assessed as **LOW** — limited harm observed; standard investigative procedures apply.",
+    }.get(risk_level, f"Risk level: **{risk_level}**.")
+    trace.append({"step": 7, "icon": "⚠️", "label": "Risk Level Assessment", "detail": risk_detail})
+
+    # Step 8 — policy rules
+    if all_policy_rules:
+        rules_str = "; ".join(all_policy_rules[:3])
+        trace.append({"step": 8, "icon": "📏", "label": "Policy Rule Overrides",
+                      "detail": f"The following policy rules modified the raw AI output: {rules_str}"})
+    else:
+        trace.append({"step": 8, "icon": "📏", "label": "Policy Rule Overrides",
+                      "detail": "No policy overrides were triggered — raw AI output accepted as-is."})
+
+    # Step 9 — conflict
+    conflict_detail = {
+        0: "Sources **fully agree** — no conflict detected. High confidence in merged output.",
+        1: "Sources show **minor discrepancies** — confidence reduced by 10%. Human review recommended.",
+        2: "Sources show **major conflict** — confidence significantly reduced. Automated decision withheld.",
+    }.get(conflict_score, "")
+    trace.append({"step": 9, "icon": "⚖️", "label": "Source Conflict Assessment", "detail": conflict_detail})
+
+    # Step 10 — liability rules fired
+    rules_fired = liability.get("rules_fired", [])
+    if rules_fired:
+        fired_str = "; ".join(rules_fired)
+        trace.append({"step": 10, "icon": "📐", "label": "Liability Rules Matched",
+                      "detail": f"Triggered: {fired_str}"})
+    else:
+        trace.append({"step": 10, "icon": "📐", "label": "Liability Rules Matched",
+                      "detail": "No specific liability rules matched — defaulting to unclear."})
+
+    # Step 11 — conclusion
+    party_labels = {"av": "Autonomous System", "human": "Human Driver",
+                    "shared": "Shared Responsibility", "unclear": "Unclear — Requires Investigation"}
+    trace.append({
+        "step": 11, "icon": "🎯",
+        "label": "Liability Conclusion",
+        "detail": (
+            f"**{party_labels.get(party, party)}** attributed with **{conf_pct}% confidence**. "
+            + ("⚠️ High uncertainty — external review required." if conf_pct < 50 else
+               "Further review recommended." if conf_pct < 70 else
+               "Confidence sufficient for preliminary determination.")
+        ),
+    })
+
+    return trace
+
+
+def build_causal_chain(final: dict, police_text: str, vehicle_text: str) -> list[dict]:
+    """
+    Build a sequence-of-failure causal chain based on root cause and text signals.
+    Returns list of {stage, label, description, active, terminal} dicts.
+    """
+    combined   = (police_text + " " + vehicle_text).lower()
+    root_cause = final.get("root_cause", "unknown")
+    risk_level = final.get("risk_level", "low")
+
+    perception_ok = any(k in combined for k in [
+        "detected", "lidar detected", "radar", "camera detected", "identified", "flagged", "sensor detected"
+    ])
+    perception_fail = any(k in combined for k in [
+        "failed to detect", "did not detect", "missed", "sensor failure", "blind spot", "lidar failed"
+    ])
+    response_fail = any(k in combined for k in [
+        "failed to brake", "did not brake", "failed to stop", "no response", "latency",
+        "insufficient braking", "delayed", "planning failure"
+    ])
+    human_action = any(k in combined for k in [
+        "driver", "pedestrian", "cyclist", "jaywalking", "ran red", "speeding",
+        "intoxicated", "darted", "sudden", "wrong lane"
+    ])
+    env_factor = any(k in combined for k in [
+        "wet road", "rain", "fog", "low visibility", "glare", "sun", "ice", "snow",
+        "poor lighting", "night", "dark", "road debris"
+    ])
+
+    stages = []
+
+    # Stage 0 — environment / precondition
+    if env_factor:
+        stages.append({
+            "stage": "Environmental Condition",
+            "description": "Adverse environmental conditions present (weather, lighting, road surface) that may have reduced system effectiveness.",
+            "active": True, "terminal": False, "icon": "🌧️",
+        })
+    else:
+        stages.append({
+            "stage": "Environmental Condition",
+            "description": "No significant environmental factors identified — nominal operating conditions assumed.",
+            "active": False, "terminal": False, "icon": "🌤️",
+        })
+
+    # Stage 1 — human / third party action
+    if human_action and root_cause == "human":
+        stages.append({
+            "stage": "Human / Third-Party Action",
+            "description": "A human driver, pedestrian, or third party performed an action that initiated or directly contributed to the collision.",
+            "active": True, "terminal": False, "icon": "🧑",
+        })
+    elif human_action:
+        stages.append({
+            "stage": "Human / Third-Party Action",
+            "description": "Human presence or action detected in the incident environment — assessed as a contributing but not primary causal factor.",
+            "active": True, "terminal": False, "icon": "🧑",
+        })
+    else:
+        stages.append({
+            "stage": "Human / Third-Party Action",
+            "description": "No significant human causal action identified from available reports.",
+            "active": False, "terminal": False, "icon": "🧑",
+        })
+
+    # Stage 2 — perception
+    if perception_fail:
+        stages.append({
+            "stage": "Perception Failure",
+            "description": "AV sensor stack failed to detect or correctly classify the hazard — the system was 'blind' to the threat.",
+            "active": True, "terminal": root_cause == "perception", "icon": "👁️",
+        })
+    elif perception_ok:
+        stages.append({
+            "stage": "Perception (Succeeded)",
+            "description": "Sensors correctly detected the hazard. Failure occurred downstream in the decision or control pipeline.",
+            "active": False, "terminal": False, "icon": "👁️",
+        })
+    else:
+        stages.append({
+            "stage": "Perception (Status Unknown)",
+            "description": "Insufficient data to confirm whether the perception layer functioned correctly.",
+            "active": True, "terminal": False, "icon": "👁️",
+        })
+
+    # Stage 3 — planning
+    if root_cause in ("planning", "perception") or response_fail:
+        is_terminal = root_cause == "planning"
+        stages.append({
+            "stage": "Planning / Decision Failure",
+            "description": (
+                "The planning module either received corrupted input (perception failure upstream) or failed to select an adequate manoeuvre despite valid sensor data."
+                if root_cause == "perception" else
+                "Planning module selected an inadequate response — incorrect trajectory, insufficient deceleration, or wrong avoidance strategy."
+            ),
+            "active": True, "terminal": is_terminal, "icon": "🧠",
+        })
+    else:
+        stages.append({
+            "stage": "Planning / Decision",
+            "description": "Planning layer not identified as a primary failure point in this incident.",
+            "active": False, "terminal": False, "icon": "🧠",
+        })
+
+    # Stage 4 — control
+    control_fail = any(k in combined for k in [
+        "insufficient braking", "steering failed", "control failure", "actuator",
+        "brake failure", "mechanical failure"
+    ])
+    if control_fail:
+        stages.append({
+            "stage": "Control / Actuation Failure",
+            "description": "The control or actuation layer failed to physically execute the commanded response — braking, steering, or acceleration commands were not properly realized.",
+            "active": True, "terminal": True, "icon": "🔧",
+        })
+    elif response_fail and root_cause != "planning":
+        stages.append({
+            "stage": "Control / Actuation",
+            "description": "Control commands were issued but execution was insufficient to prevent the collision.",
+            "active": True, "terminal": False, "icon": "🔧",
+        })
+    else:
+        stages.append({
+            "stage": "Control / Actuation",
+            "description": "No specific control/actuation failure identified.",
+            "active": False, "terminal": False, "icon": "🔧",
+        })
+
+    # Stage 5 — collision
+    severity_note = {
+        "high":   "High-severity impact — injuries, fatalities, or significant property damage reported.",
+        "medium": "Medium-severity impact — notable damage or minor injuries.",
+        "low":    "Low-severity impact — minor contact or property damage only.",
+    }.get(risk_level, "")
+    stages.append({
+        "stage": "Collision",
+        "description": severity_note,
+        "active": True, "terminal": True, "icon": "💥",
+    })
+
+    return stages
+
+
 def generate_report_draft(
     client: openai.OpenAI,
     police_text: str,
@@ -460,8 +754,17 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     conflict_score, conflicts = compute_conflict(police_adj, vehicle_adj)
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
-    liability = compute_liability(final, police_text, vehicle_text, conflict_score)
-    workflow  = compute_workflow_decisions(final, liability, conflict_score)
+    liability    = compute_liability(final, police_text, vehicle_text, conflict_score)
+    workflow     = compute_workflow_decisions(final, liability, conflict_score)
+    all_policy_rules = list(dict.fromkeys(
+        apply_policy_rules(police_raw, police_text)[1]
+        + apply_policy_rules(vehicle_raw, vehicle_text)[1]
+        + apply_policy_rules(final, police_text + " " + vehicle_text)[1]
+    ))
+    decision_trace = build_decision_trace(
+        final, liability, police_text, vehicle_text, conflict_score, all_policy_rules
+    )
+    causal_chain = build_causal_chain(final, police_text, vehicle_text)
 
     with st.spinner("Generating incident report draft..."):
         try:
@@ -481,19 +784,21 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "timestamp":            datetime.now().strftime("%H:%M:%S"),
     })
     st.session_state.last_result = {
-        "police_raw":    police_raw,
-        "vehicle_raw":   vehicle_raw,
-        "police_adj":    police_adj,
-        "vehicle_adj":   vehicle_adj,
-        "police_rules":  police_rules,
-        "vehicle_rules": vehicle_rules,
-        "final_rules":   final_rules,
-        "conflict_score": conflict_score,
-        "conflicts":     conflicts,
-        "final":         final,
-        "liability":     liability,
-        "workflow":      workflow,
-        "report_text":   report_text,
+        "police_raw":      police_raw,
+        "vehicle_raw":     vehicle_raw,
+        "police_adj":      police_adj,
+        "vehicle_adj":     vehicle_adj,
+        "police_rules":    police_rules,
+        "vehicle_rules":   vehicle_rules,
+        "final_rules":     final_rules,
+        "conflict_score":  conflict_score,
+        "conflicts":       conflicts,
+        "final":           final,
+        "liability":       liability,
+        "workflow":        workflow,
+        "report_text":     report_text,
+        "decision_trace":  decision_trace,
+        "causal_chain":    causal_chain,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -509,9 +814,11 @@ if "last_result" in st.session_state:
     conflict_score = r["conflict_score"]
     conflicts     = r["conflicts"]
     final         = r["final"]
-    liability     = r["liability"]
-    workflow      = r["workflow"]
-    report_text   = r["report_text"]
+    liability      = r["liability"]
+    workflow       = r["workflow"]
+    report_text    = r["report_text"]
+    decision_trace = r["decision_trace"]
+    causal_chain   = r["causal_chain"]
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -633,6 +940,71 @@ if "last_result" in st.session_state:
         st.error("📋 **Recommended Action:** Escalate to AV system manufacturer for root cause analysis of the autonomous stack. Preserve all telemetry logs immediately.")
     else:
         st.warning("📋 **Recommended Action:** Review human driver's actions and applicable traffic law before finalising liability determination.")
+
+    # ── EXPLAINABILITY & REASONING TRACE ────────────────────────────────────
+    st.divider()
+    st.subheader("🔍 Explainability & Reasoning Trace")
+
+    tab_trace, tab_chain = st.tabs(["📋 Decision Trace", "🔗 Causal Chain"])
+
+    with tab_trace:
+        st.markdown(
+            "Step-by-step reasoning chain showing how the system moved from observed facts to the liability conclusion."
+        )
+        for item in decision_trace:
+            is_conclusion = item["step"] == len(decision_trace)
+            step_color = "#d62728" if is_conclusion else "#1f77b4"
+            with st.container(border=True):
+                col_num, col_body = st.columns([1, 11])
+                col_num.markdown(
+                    f"<div style='font-size:1.3rem;font-weight:700;color:{step_color};text-align:center'>"
+                    f"{item['icon']}<br><small style='font-size:0.7rem'>Step {item['step']}</small></div>",
+                    unsafe_allow_html=True,
+                )
+                col_body.markdown(f"**{item['label']}**")
+                col_body.markdown(item["detail"])
+
+    with tab_chain:
+        st.markdown(
+            "Sequence of failure stages that led to the collision — active stages are highlighted."
+        )
+
+        for i, stage in enumerate(causal_chain):
+            active  = stage["active"]
+            terminal = stage.get("terminal", False)
+
+            if terminal and active:
+                border_color = "#d62728"
+                bg = "#fff0f0"
+            elif active:
+                border_color = "#ff7f0e"
+                bg = "#fff8f0"
+            else:
+                border_color = "#cccccc"
+                bg = "#f8f8f8"
+
+            st.markdown(
+                f"<div style='"
+                f"border-left: 4px solid {border_color};"
+                f"background:{bg};"
+                f"padding:10px 14px;"
+                f"border-radius:6px;"
+                f"margin-bottom:4px;"
+                f"opacity:{'1.0' if active else '0.45'};"
+                f"'>"
+                f"<span style='font-size:1.1rem'>{stage['icon']}</span> "
+                f"<strong>{stage['stage']}</strong>"
+                f"{'  🔴 <em>Failure point</em>' if terminal and active else ''}"
+                f"<br><span style='font-size:0.9rem;color:#444'>{stage['description']}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+            if i < len(causal_chain) - 1:
+                connector_color = "#d62728" if causal_chain[i+1]["active"] else "#cccccc"
+                st.markdown(
+                    f"<div style='text-align:center;font-size:1.2rem;color:{connector_color};margin:2px 0'>↓</div>",
+                    unsafe_allow_html=True,
+                )
 
     # ── ACTION & WORKFLOW LAYER ──────────────────────────────────────────────
     st.divider()
