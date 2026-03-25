@@ -392,6 +392,154 @@ def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int
     }
 
 
+def compute_uncertainty(
+    final: dict,
+    liability: dict,
+    conflict_score: int,
+    validation: dict,
+    police_text: str,
+    vehicle_text: str,
+) -> dict:
+    """
+    Derive an uncertainty score (0–1) from multiple evidence quality signals.
+    Returns: {score, level, label, contributors, explanation, forced_unclear}
+    """
+    combined  = (police_text + " " + vehicle_text).lower()
+    party     = liability.get("party", "unclear")
+    lib_conf  = liability.get("confidence", 0)
+    root_cause = final.get("root_cause", "")
+
+    score = 0.0
+    contributors = []  # list of (reason_str, weight_added)
+
+    # ── Source conflict ───────────────────────────────────────────────────────
+    if conflict_score == 2:
+        score += 0.30
+        contributors.append(("Major conflict between police and vehicle reports", 0.30))
+    elif conflict_score == 1:
+        score += 0.15
+        contributors.append(("Minor discrepancies between source reports", 0.15))
+
+    # ── Validation contradictions ─────────────────────────────────────────────
+    n_contra = len(validation.get("contradictions", []))
+    contra_weight = min(0.40, n_contra * 0.20)
+    if contra_weight > 0:
+        score += contra_weight
+        contributors.append((
+            f"{n_contra} logical contradiction(s) detected in outputs",
+            contra_weight,
+        ))
+
+    # ── Liability confidence ──────────────────────────────────────────────────
+    if lib_conf < 0.50:
+        score += 0.20
+        contributors.append((f"Liability confidence is low ({int(lib_conf*100)}%)", 0.20))
+    elif lib_conf < 0.70:
+        score += 0.10
+        contributors.append((f"Liability confidence is moderate ({int(lib_conf*100)}%)", 0.10))
+
+    # ── Unclear liability party ───────────────────────────────────────────────
+    if party == "unclear":
+        score += 0.15
+        contributors.append(("Liability party could not be determined", 0.15))
+
+    # ── Missing perception evidence ───────────────────────────────────────────
+    has_any_perception = any(k in combined for k in [
+        "detected", "failed to detect", "sensor", "lidar", "radar", "camera",
+        "identified", "missed", "blind spot",
+    ])
+    if not has_any_perception:
+        score += 0.10
+        contributors.append(("No sensor/perception evidence in either report", 0.10))
+
+    # ── Missing root cause evidence ───────────────────────────────────────────
+    if not root_cause or root_cause == "unknown":
+        score += 0.10
+        contributors.append(("Root cause could not be determined", 0.10))
+
+    # ── Thin evidence (very short reports) ───────────────────────────────────
+    police_words  = len(police_text.split())
+    vehicle_words = len(vehicle_text.split())
+    if police_words < 30 or vehicle_words < 30:
+        score += 0.15
+        contributors.append(("One or both reports are very short (< 30 words) — thin evidence base", 0.15))
+    elif police_words < 60 or vehicle_words < 60:
+        score += 0.07
+        contributors.append(("Reports are brief — limited evidence base", 0.07))
+
+    # ── No human / AV fault signals at all ───────────────────────────────────
+    has_av_signal = any(k in combined for k in [
+        "av", "autonomous", "system", "sensor", "lidar", "radar", "camera",
+        "failed to brake", "planning", "perception",
+    ])
+    has_human_signal = any(k in combined for k in [
+        "driver", "pedestrian", "human", "cyclist", "jaywalking", "ran red",
+    ])
+    if not has_av_signal and not has_human_signal:
+        score += 0.10
+        contributors.append(("No AV or human fault signals detected in either report", 0.10))
+
+    score = round(min(1.0, score), 2)
+
+    # ── Level classification ──────────────────────────────────────────────────
+    if score < 0.30:
+        level, label, color = "low",      "Low",      "green"
+    elif score < 0.60:
+        level, label, color = "moderate", "Moderate", "orange"
+    elif score < 0.80:
+        level, label, color = "high",     "High",     "red"
+    else:
+        level, label, color = "critical", "Critical", "darkred"
+
+    # ── Apply effects when score > 0.6 ───────────────────────────────────────
+    forced_unclear = score > 0.60
+    corrected_liability = copy.deepcopy(liability)
+    if forced_unclear:
+        corrected_liability["party"] = "unclear"
+        corrected_liability["confidence"] = min(
+            corrected_liability.get("confidence", 0.35), 0.35
+        )
+        if "reasoning" in corrected_liability:
+            corrected_liability["reasoning"] += (
+                f" [Uncertainty override: score {score} > 0.6 — liability forced to 'unclear', "
+                f"confidence capped at 35%.]"
+            )
+
+    # ── Narrative explanation ─────────────────────────────────────────────────
+    if level == "low":
+        explanation = (
+            "Evidence is sufficient and internally consistent. "
+            "The system can make a reliable determination with the available data."
+        )
+    elif level == "moderate":
+        explanation = (
+            "Some gaps or discrepancies exist in the evidence. "
+            "The determination is made with reduced confidence and secondary review is recommended."
+        )
+    elif level == "high":
+        explanation = (
+            "Significant uncertainty exists due to conflicting sources, missing evidence, or logical contradictions. "
+            "Liability has been set to 'unclear' and confidence is capped. Manual investigation is required."
+        )
+    else:
+        explanation = (
+            "Evidence quality is critically insufficient for automated determination. "
+            "Multiple compounding uncertainty factors are present. "
+            "This case must be escalated to a qualified human investigator immediately."
+        )
+
+    return {
+        "score":                score,
+        "level":                level,
+        "label":                label,
+        "color":                color,
+        "contributors":         contributors,
+        "explanation":          explanation,
+        "forced_unclear":       forced_unclear,
+        "corrected_liability":  corrected_liability,
+    }
+
+
 def build_decision_trace(
     final: dict,
     liability: dict,
@@ -923,6 +1071,8 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     validation  = validate_and_correct(final, liability, police_text, vehicle_text)
     final       = validation["corrected_final"]
     liability   = validation["corrected_liability"]
+    uncertainty = compute_uncertainty(final, liability, conflict_score, validation, police_text, vehicle_text)
+    liability   = uncertainty["corrected_liability"]
     workflow    = compute_workflow_decisions(final, liability, conflict_score)
     all_policy_rules = list(dict.fromkeys(
         apply_policy_rules(police_raw, police_text)[1]
@@ -968,6 +1118,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "decision_trace":  decision_trace,
         "causal_chain":    causal_chain,
         "validation":      validation,
+        "uncertainty":     uncertainty,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -989,6 +1140,7 @@ if "last_result" in st.session_state:
     decision_trace = r["decision_trace"]
     causal_chain   = r["causal_chain"]
     validation     = r["validation"]
+    uncertainty    = r["uncertainty"]
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -1058,6 +1210,53 @@ if "last_result" in st.session_state:
         delta_color="inverse",
     )
     st.info(final.get("reasoning", ""))
+
+    # ── UNCERTAINTY LEVEL ────────────────────────────────────────────────────
+    st.divider()
+    st.subheader("🌫️ Uncertainty Level")
+
+    u_score = uncertainty["score"]
+    u_level = uncertainty["level"]
+    u_label = uncertainty["label"]
+
+    u_col1, u_col2 = st.columns([1, 3])
+
+    with u_col1:
+        pct_display = int(u_score * 100)
+        st.metric("Uncertainty Score", f"{pct_display}%")
+        level_badges = {
+            "low":      "🟢 Low",
+            "moderate": "🟡 Moderate",
+            "high":     "🔴 High",
+            "critical": "🚨 Critical",
+        }
+        st.markdown(f"**Level:** {level_badges.get(u_level, u_label)}")
+        if uncertainty["forced_unclear"]:
+            st.error("⚠️ Liability overridden → **Unclear**")
+
+    with u_col2:
+        if u_level == "low":
+            st.success(f"✅ {uncertainty['explanation']}")
+        elif u_level == "moderate":
+            st.info(f"ℹ️ {uncertainty['explanation']}")
+        elif u_level == "high":
+            st.warning(f"⚠️ {uncertainty['explanation']}")
+        else:
+            st.error(f"🚨 {uncertainty['explanation']}")
+
+    if uncertainty["contributors"]:
+        with st.expander("📊 Uncertainty Factors Breakdown", expanded=(u_level in ("high", "critical"))):
+            st.markdown("Each factor below contributed to the overall uncertainty score:")
+            total = sum(w for _, w in uncertainty["contributors"])
+            for reason, weight in sorted(uncertainty["contributors"], key=lambda x: -x[1]):
+                share = int(weight / max(total, 0.01) * 100)
+                bar_filled = round(weight / 1.0 * 20)
+                bar_str = "█" * bar_filled + "░" * (20 - bar_filled)
+                st.markdown(
+                    f"- **+{int(weight*100)}%** &nbsp; `{bar_str}` &nbsp; {reason} "
+                    f"<small>({share}% of total uncertainty)</small>",
+                    unsafe_allow_html=True,
+                )
 
     # ── CONSISTENCY VALIDATION BADGE ─────────────────────────────────────────
     st.divider()
