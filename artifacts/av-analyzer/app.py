@@ -222,6 +222,146 @@ def compute_liability(final: dict, police_text: str, vehicle_text: str, conflict
     }
 
 
+def validate_and_correct(final: dict, liability: dict, police_text: str, vehicle_text: str) -> dict:
+    """
+    Check for logical contradictions between signals, root_cause, and liability.
+    Returns corrected final/liability dicts plus a full audit of what was found and fixed.
+    """
+    combined = (police_text + " " + vehicle_text).lower()
+
+    # ── Shared signal flags (mirrors those in compute_liability / build_decision_trace)
+    perception_ok = any(k in combined for k in [
+        "detected", "lidar detected", "radar detected", "camera detected",
+        "sensor detected", "identified", "saw the", "flagged",
+    ])
+    perception_fail = any(k in combined for k in [
+        "failed to detect", "did not detect", "sensor failure", "missed",
+        "blind spot", "lidar failed", "radar failed", "camera failed",
+    ])
+    response_fail = any(k in combined for k in [
+        "failed to brake", "did not brake", "failed to stop", "no response",
+        "failed to respond", "latency", "delayed", "insufficient braking", "planning failure",
+    ])
+    av_no_response_signal = any(k in combined for k in [
+        "detected but", "saw but", "identified but", "failed to brake",
+        "failed to stop", "insufficient braking", "delayed response",
+        "response time", "latency", "planning failure",
+    ])
+    human_caused_text = any(k in combined for k in [
+        "driver error", "human error", "driver failed", "ran red light",
+        "wrong lane", "intoxicated", "distracted driver", "speeding",
+        "jaywalking", "darted", "sudden movement", "unpredictable",
+    ])
+    av_failed_mitigate = any(k in combined for k in [
+        "failed to mitigate", "could have avoided", "av failed", "system failed",
+        "emergency brake", "emergency braking", "did not respond", "no response",
+    ])
+
+    cf = copy.deepcopy(final)
+    cl = copy.deepcopy(liability)
+    root_cause = cf.get("root_cause", "").lower()
+    party      = cl.get("party", "unclear")
+
+    contradictions   = []
+    resolution_notes = []
+
+    # ── Check 1: Perception reported as OK but root_cause == "perception"
+    if perception_ok and not perception_fail and root_cause == "perception":
+        contradictions.append(
+            "Perception layer shows **successful detection** signals, yet root cause was classified as "
+            "**perception failure** — these are mutually exclusive."
+        )
+        if response_fail or av_no_response_signal:
+            cf["root_cause"] = "planning"
+            resolution_notes.append(
+                "Root cause corrected **perception → planning** "
+                "(detection succeeded; response pipeline failed)."
+            )
+        else:
+            cf["root_cause"] = "environment"
+            resolution_notes.append(
+                "Root cause corrected **perception → environment** "
+                "(no downstream failure evidence; external factors assumed)."
+            )
+        cf["confidence"] = max(0.0, round(cf.get("confidence", 0) - 0.15, 2))
+
+    # ── Check 2: Planning failure signals present, root_cause not "planning" or "perception"
+    if response_fail and av_no_response_signal and root_cause not in ("planning", "perception"):
+        if not (human_caused_text and root_cause == "human"):
+            contradictions.append(
+                f"Planning/response failure signals are present (latency, insufficient braking, "
+                f"no response), but root cause is classified as **'{root_cause}'**."
+            )
+            cf["root_cause"] = "planning"
+            resolution_notes.append(
+                "Root cause corrected to **planning** based on response failure evidence."
+            )
+            cf["confidence"] = max(0.0, round(cf.get("confidence", 0) - 0.10, 2))
+        else:
+            resolution_notes.append(
+                "Planning failure signals noted as **secondary factor** alongside primary human causation."
+            )
+
+    # ── Check 3: Conflicting perception signals (both OK and FAIL in same reports)
+    if perception_ok and perception_fail:
+        contradictions.append(
+            "**Conflicting perception signals**: reports simultaneously indicate both "
+            "successful sensor detection and sensor failure — sources are internally inconsistent."
+        )
+        resolution_notes.append(
+            "Perception status marked **ambiguous**. Confidence reduced; manual review of raw sensor logs required."
+        )
+        cf["confidence"]  = max(0.0, round(cf.get("confidence", 0) - 0.10, 2))
+        cl["confidence"] = max(0.10, round(cl.get("confidence", 0) - 0.10, 2))
+
+    # ── Check 4: Liability = "av" but root_cause = "human" with no AV mitigation failure
+    if party == "av" and cf.get("root_cause", "") == "human" and not av_failed_mitigate:
+        contradictions.append(
+            "Liability attributed to **Autonomous System**, but root cause is **human** "
+            "with no AV mitigation failure detected — logically inconsistent."
+        )
+        cl["party"]      = "unclear"
+        cl["confidence"] = max(0.10, round(cl.get("confidence", 0) - 0.20, 2))
+        cl["reasoning"]  = cl.get("reasoning", "") + (
+            " Contradiction detected: liability attribution revised to 'unclear' pending manual review."
+        )
+        resolution_notes.append(
+            "Liability corrected **AV → unclear** (root cause and liability were contradictory)."
+        )
+
+    # ── Check 5: Liability = "human" but AV system failure is the root cause
+    if party == "human" and cf.get("root_cause", "") in ("perception", "planning") and not human_caused_text:
+        contradictions.append(
+            "Liability attributed to **Human Driver**, but root cause indicates an "
+            "**AV system failure** — attribution does not match failure evidence."
+        )
+        cl["party"]     = "av"
+        cl["reasoning"] = cl.get("reasoning", "") + (
+            " Contradiction detected: liability corrected to Autonomous System based on root cause."
+        )
+        resolution_notes.append(
+            "Liability corrected **human → AV** (AV system failure is root cause; no human causal signals)."
+        )
+
+    # ── Append resolution note to reasoning if anything was changed
+    if resolution_notes:
+        suffix = " [Consistency correction: " + " | ".join(resolution_notes) + "]"
+        cf["reasoning"] = cf.get("reasoning", "") + suffix
+
+    severity = "clean" if not contradictions else (
+        "adjusted" if len(contradictions) <= 1 else "uncertain"
+    )
+
+    return {
+        "is_consistent":      len(contradictions) == 0,
+        "severity":           severity,
+        "contradictions":     contradictions,
+        "resolution_notes":   resolution_notes,
+        "corrected_final":    cf,
+        "corrected_liability": cl,
+    }
+
+
 def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int) -> dict:
     """Rule-based operational decision flags."""
     party      = liability.get("party", "unclear")
@@ -259,6 +399,7 @@ def build_decision_trace(
     vehicle_text: str,
     conflict_score: int,
     all_policy_rules: list,
+    validation: dict | None = None,
 ) -> list[dict]:
     """
     Build a step-by-step reasoning chain from observed facts → liability conclusion.
@@ -387,11 +528,35 @@ def build_decision_trace(
         trace.append({"step": 10, "icon": "📐", "label": "Liability Rules Matched",
                       "detail": "No specific liability rules matched — defaulting to unclear."})
 
-    # Step 11 — conclusion
+    # Step 11 — consistency validation
+    if validation:
+        if validation["is_consistent"]:
+            val_icon   = "✅"
+            val_detail = (
+                "All intermediate outputs are **logically consistent** — root cause, "
+                "liability party, and detected signals are fully aligned. No corrections needed."
+            )
+        else:
+            corrections_str = " | ".join(validation["resolution_notes"]) if validation["resolution_notes"] else "None"
+            val_detail = (
+                f"**{len(validation['contradictions'])} contradiction(s) detected.** "
+                f"Automatic corrections applied: {corrections_str}. "
+                f"Confidence adjusted accordingly."
+            )
+            val_icon = "⚠️" if validation["severity"] == "adjusted" else "🔴"
+        trace.append({
+            "step": 11, "icon": val_icon, "label": "Consistency Validation",
+            "detail": val_detail,
+        })
+    else:
+        trace.append({"step": 11, "icon": "✅", "label": "Consistency Validation",
+                      "detail": "Consistency check not performed."})
+
+    # Step 12 — conclusion
     party_labels = {"av": "Autonomous System", "human": "Human Driver",
                     "shared": "Shared Responsibility", "unclear": "Unclear — Requires Investigation"}
     trace.append({
-        "step": 11, "icon": "🎯",
+        "step": 12, "icon": "🎯",
         "label": "Liability Conclusion",
         "detail": (
             f"**{party_labels.get(party, party)}** attributed with **{conf_pct}% confidence**. "
@@ -754,15 +919,18 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     conflict_score, conflicts = compute_conflict(police_adj, vehicle_adj)
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
-    liability    = compute_liability(final, police_text, vehicle_text, conflict_score)
-    workflow     = compute_workflow_decisions(final, liability, conflict_score)
+    liability   = compute_liability(final, police_text, vehicle_text, conflict_score)
+    validation  = validate_and_correct(final, liability, police_text, vehicle_text)
+    final       = validation["corrected_final"]
+    liability   = validation["corrected_liability"]
+    workflow    = compute_workflow_decisions(final, liability, conflict_score)
     all_policy_rules = list(dict.fromkeys(
         apply_policy_rules(police_raw, police_text)[1]
         + apply_policy_rules(vehicle_raw, vehicle_text)[1]
         + apply_policy_rules(final, police_text + " " + vehicle_text)[1]
     ))
     decision_trace = build_decision_trace(
-        final, liability, police_text, vehicle_text, conflict_score, all_policy_rules
+        final, liability, police_text, vehicle_text, conflict_score, all_policy_rules, validation
     )
     causal_chain = build_causal_chain(final, police_text, vehicle_text)
 
@@ -799,6 +967,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "report_text":     report_text,
         "decision_trace":  decision_trace,
         "causal_chain":    causal_chain,
+        "validation":      validation,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -819,6 +988,7 @@ if "last_result" in st.session_state:
     report_text    = r["report_text"]
     decision_trace = r["decision_trace"]
     causal_chain   = r["causal_chain"]
+    validation     = r["validation"]
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -888,6 +1058,37 @@ if "last_result" in st.session_state:
         delta_color="inverse",
     )
     st.info(final.get("reasoning", ""))
+
+    # ── CONSISTENCY VALIDATION BADGE ─────────────────────────────────────────
+    st.divider()
+    st.subheader("🧪 Consistency Validation")
+    sev = validation["severity"]
+    if sev == "clean":
+        st.success(
+            "✅ **All outputs are internally consistent.** "
+            "Root cause, liability attribution, and detected signals are logically aligned."
+        )
+    elif sev == "adjusted":
+        st.warning(
+            f"⚠️ **{len(validation['contradictions'])} contradiction(s) detected and automatically corrected.** "
+            "Outputs below reflect the corrected values."
+        )
+    else:
+        st.error(
+            f"🔴 **{len(validation['contradictions'])} significant contradiction(s) detected.** "
+            "Confidence has been reduced and manual review is strongly recommended."
+        )
+
+    if validation["contradictions"]:
+        with st.expander("🔎 Contradictions Found", expanded=True):
+            for c in validation["contradictions"]:
+                st.markdown(f"- {c}")
+        with st.expander("🔧 Corrections Applied"):
+            if validation["resolution_notes"]:
+                for note in validation["resolution_notes"]:
+                    st.markdown(f"- {note}")
+            else:
+                st.markdown("_No automatic corrections were possible — manual review required._")
 
     # ── LIABILITY ASSESSMENT ─────────────────────────────────────────────────
     st.divider()
