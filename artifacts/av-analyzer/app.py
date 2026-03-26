@@ -851,6 +851,187 @@ def apply_safety_doctrine(
     }
 
 
+def extract_contributing_factors(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+    stack_layers: dict | None = None,
+    safety_doctrine: dict | None = None,
+) -> dict:
+    """
+    Separate PRIMARY root cause (always an AV stack layer) from CONTRIBUTING FACTORS
+    (environment, human behavior). Normalizes "environment" and "human" root causes to
+    the AV layer they caused to fail. Environment and human behavior cannot be the
+    primary root cause when any AV layer failure is present.
+    """
+    combined = (police_text + " " + vehicle_text).lower()
+    current_rc = final.get("root_cause", "unclear").lower()
+    contributing: list[dict] = []
+
+    # ── Environment signal detection ──────────────────────────────────────────
+    env_signals: list[dict] = []
+
+    # Construction / road changes
+    if any(k in combined for k in ["construction", "work zone", "roadwork", "construction zone"]):
+        env_signals.append({"category": "environment", "detail": "Dynamic construction environment", "icon": "⚠️", "affects_layer": "planning"})
+    if any(k in combined for k in ["cone", "cones", "barrier", "temporary sign", "temporary marker", "repositioned"]):
+        env_signals.append({"category": "environment", "detail": "Temporary lane markers / repositioned cones", "icon": "⚠️", "affects_layer": "planning"})
+    # Adverse weather
+    if any(k in combined for k in ["rain", "raining", "wet road", "wet surface", "slippery"]):
+        env_signals.append({"category": "environment", "detail": "Wet or slippery road conditions", "icon": "⚠️", "affects_layer": "perception"})
+    if any(k in combined for k in ["snow", "icy", "ice", "freezing", "frost"]):
+        env_signals.append({"category": "environment", "detail": "Icy or snowy road conditions", "icon": "⚠️", "affects_layer": "control"})
+    if any(k in combined for k in ["fog", "foggy", "low visibility", "reduced visibility", "visibility was poor"]):
+        env_signals.append({"category": "environment", "detail": "Reduced visibility due to fog", "icon": "⚠️", "affects_layer": "perception"})
+    if any(k in combined for k in ["glare", "sun glare", "blinded by sun", "into the sun"]):
+        env_signals.append({"category": "environment", "detail": "Solar glare affecting visual sensors", "icon": "⚠️", "affects_layer": "perception"})
+    if any(k in combined for k in ["night", "dark", "low light", "poor lighting", "no street light"]):
+        env_signals.append({"category": "environment", "detail": "Low-light or nighttime conditions", "icon": "⚠️", "affects_layer": "perception"})
+    # Road infrastructure
+    if any(k in combined for k in ["debris", "road debris", "object in road", "obstruction in road"]):
+        env_signals.append({"category": "environment", "detail": "Road debris or unexpected obstruction", "icon": "⚠️", "affects_layer": "perception"})
+    if any(k in combined for k in ["outdated map", "wrong lane", "hd map", "map discrepancy", "lane change", "lane closed"]):
+        env_signals.append({"category": "environment", "detail": "Mapping or lane data discrepancy", "icon": "⚠️", "affects_layer": "planning"})
+
+    # ── Extreme environment check (may be root cause by itself) ───────────────
+    extreme_env = any(k in combined for k in [
+        "zero visibility", "whiteout", "complete darkness", "flooded road",
+        "total obstruction", "impassable",
+    ])
+
+    # ── Human behavior signal detection ───────────────────────────────────────
+    human_signals: list[dict] = []
+
+    if any(k in combined for k in [
+        "jaywalking", "jaywalked", "jaywalk",
+        "outside crosswalk", "outside the crosswalk", "outside marked", "outside the marked",
+        "mid-block", "not in crosswalk", "not at a crosswalk", "not in the crosswalk",
+    ]):
+        human_signals.append({"category": "human_behavior", "detail": "Pedestrian crossed outside marked crosswalk", "icon": "⚠️"})
+    if any(k in combined for k in [
+        "ran red light", "ran stop sign", "traffic violation", "ran a red",
+        "ran the red", "violated traffic", "ignored signal",
+    ]):
+        human_signals.append({"category": "human_behavior", "detail": "Human traffic law violation", "icon": "⚠️"})
+    if any(k in combined for k in ["distracted", "phone", "inattentive", "not paying attention"]):
+        human_signals.append({"category": "human_behavior", "detail": "Driver or operator inattention", "icon": "⚠️"})
+    if any(k in combined for k in ["speeding", "excessive speed", "too fast", "overspeed"]):
+        human_signals.append({"category": "human_behavior", "detail": "Excessive speed by human party", "icon": "⚠️"})
+    if any(k in combined for k in [
+        "darted", "suddenly", "sudden movement", "unexpected movement",
+        "erratic", "unpredictable", "darted out", "ran into",
+    ]):
+        human_signals.append({"category": "human_behavior", "detail": "Sudden or erratic movement by road user", "icon": "⚠️"})
+    if any(k in combined for k in ["intoxicated", "drunk", "impaired", "under the influence"]):
+        human_signals.append({"category": "human_behavior", "detail": "Driver impairment (alcohol/substance)", "icon": "⚠️"})
+
+    # ── Determine AV layer failures from stack_layers ─────────────────────────
+    av_stack_failed = False
+    av_failed_layers: list[str] = []
+    if stack_layers:
+        for layer in ["perception", "prediction", "planning", "control"]:
+            if stack_layers.get(layer, {}).get("status") in ("failure", "partial_failure"):
+                av_stack_failed = True
+                av_failed_layers.append(layer)
+    doctrine_violated = safety_doctrine and safety_doctrine.get("av_violated_doctrine", False)
+
+    # ── Root cause normalization ───────────────────────────────────────────────
+    original_rc = current_rc
+    normalized_rc = current_rc
+    root_cause_changed = False
+
+    if current_rc in ("environment", "env"):
+        if extreme_env and not av_stack_failed and not doctrine_violated:
+            # Only valid root cause case where environment alone can be primary
+            normalized_rc = "environment"
+        else:
+            # Find which AV layer the environment most affected
+            env_affected_layers = [s["affects_layer"] for s in env_signals if "affects_layer" in s]
+            if env_affected_layers:
+                # Prioritize: perception > planning > control
+                for preferred in ["perception", "planning", "control"]:
+                    if preferred in env_affected_layers:
+                        normalized_rc = preferred
+                        break
+                else:
+                    normalized_rc = env_affected_layers[0]
+            elif av_failed_layers:
+                normalized_rc = av_failed_layers[0]
+            else:
+                normalized_rc = "perception"  # default AV layer when environment affected something
+            root_cause_changed = True
+        # Always add environment as contributing factor when it's present
+        for s in env_signals:
+            contributing.append({"category": "environment", "detail": s["detail"], "icon": s["icon"]})
+
+    elif current_rc in ("human", "human_behavior", "human_error"):
+        if av_stack_failed or doctrine_violated:
+            # Human cannot be primary root cause when AV failed — reclassify
+            if av_failed_layers:
+                # Pick most upstream failure
+                for preferred in ["perception", "prediction", "planning", "control"]:
+                    if preferred in av_failed_layers:
+                        normalized_rc = preferred
+                        break
+            elif doctrine_violated and safety_doctrine.get("priority_root_cause"):
+                normalized_rc = safety_doctrine["priority_root_cause"]
+            else:
+                normalized_rc = "planning"
+            root_cause_changed = True
+            # Add human as contributing factor
+            if human_signals:
+                for s in human_signals:
+                    contributing.append({"category": "human_behavior", "detail": s["detail"], "icon": s["icon"]})
+            else:
+                contributing.append({
+                    "category": "human_behavior",
+                    "detail": "Human behavior contributed to incident conditions",
+                    "icon": "⚠️",
+                })
+        else:
+            # Human is genuinely primary (AV behaved correctly)
+            normalized_rc = "human"
+            # Still note any environmental factors
+            for s in env_signals:
+                contributing.append({"category": "environment", "detail": s["detail"], "icon": s["icon"]})
+    else:
+        # Root cause is already an AV layer — keep it, but collect context signals
+        for s in env_signals:
+            contributing.append({"category": "environment", "detail": s["detail"], "icon": s["icon"]})
+        # Human behavior that contributed but AV is primary
+        if human_signals:
+            for s in human_signals:
+                contributing.append({"category": "human_behavior", "detail": s["detail"], "icon": s["icon"]})
+        elif stack_layers and stack_layers.get("human_behavior", {}).get("status") in ("failure", "partial_failure"):
+            # Fallback: stack layers detected human behavior even if no specific keyword matched
+            _hb_reasons = stack_layers.get("human_behavior", {}).get("reasons", [])
+            _hb_detail = _hb_reasons[0] if _hb_reasons else "Human behavior contributed to incident conditions"
+            contributing.append({
+                "category": "human_behavior",
+                "detail": _hb_detail,
+                "icon": "⚠️",
+            })
+
+    # De-duplicate contributing factors by detail string
+    seen_details: set[str] = set()
+    unique_contributing: list[dict] = []
+    for c in contributing:
+        if c["detail"] not in seen_details:
+            seen_details.add(c["detail"])
+            unique_contributing.append(c)
+
+    return {
+        "root_cause":          normalized_rc,
+        "original_root_cause": original_rc,
+        "root_cause_changed":  root_cause_changed,
+        "contributing_factors": unique_contributing,
+        "env_signals":          env_signals,
+        "human_signals":        human_signals,
+        "av_stack_failed":      av_stack_failed,
+        "extreme_env":          extreme_env,
+    }
+
+
 def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int) -> dict:
     """Rule-based operational decision flags."""
     party      = liability.get("party", "unclear")
@@ -1082,6 +1263,7 @@ def build_decision_trace(
     validation: dict | None = None,
     stack_layers: dict | None = None,
     safety_doctrine: dict | None = None,
+    cf_result: dict | None = None,
 ) -> list[dict]:
     """
     Build a step-by-step reasoning chain from observed facts → liability conclusion.
@@ -1308,10 +1490,42 @@ def build_decision_trace(
         }.get(root_cause, f"Root cause classified as **{root_cause}**.")
         rc_ev_kws = rc_kw_map.get(root_cause, [root_cause])
 
+    # ── Enrich root cause step with contributing factors split ───────────────
+    _cf_factors   = (cf_result or {}).get("contributing_factors", [])
+    _rc_changed   = (cf_result or {}).get("root_cause_changed", False)
+    _orig_rc      = (cf_result or {}).get("original_root_cause", root_cause)
+    _env_cfs      = [c["detail"] for c in _cf_factors if c["category"] == "environment"]
+    _human_cfs    = [c["detail"] for c in _cf_factors if c["category"] == "human_behavior"]
+
+    # Build primary failure text
+    _primary_rc_label = ROOT_CAUSE_LABELS.get(final.get("root_cause", root_cause),
+                                               final.get("root_cause", root_cause))
+    _primary_line = f"**Primary Failure: {_primary_rc_label} failure** — {rc_detail_txt.rstrip('.')}"
+
+    # Reclassification note
+    if _rc_changed:
+        _orig_label = ROOT_CAUSE_LABELS.get(_orig_rc, _orig_rc.replace("_", " ").title())
+        _primary_line += (
+            f"\n\n> ⚠️ *Root cause reclassified from **{_orig_label}** → **{_primary_rc_label}** "
+            f"because {_orig_label.lower()} cannot be the primary root cause when an AV layer failure is present.*"
+        )
+
+    # Contributing context text
+    _contributing_lines: list[str] = []
+    if _env_cfs:
+        _contributing_lines.append("**Contributing Context — Environment:** " + "; ".join(_env_cfs))
+    if _human_cfs:
+        _contributing_lines.append("**Contributing Context — Human Behavior:** " + "; ".join(_human_cfs))
+
+    if _contributing_lines:
+        _full_detail = _primary_line + "\n\n" + "\n\n".join(_contributing_lines)
+    else:
+        _full_detail = _primary_line
+
     trace.append({
         "step": 8, "icon": "🔍",
         "label": "Root Cause Determination",
-        "detail": rc_detail_txt,
+        "detail": _full_detail,
         "evidence": _evidence_for_step(police_text, vehicle_text, rc_ev_kws),
     })
 
@@ -1488,6 +1702,7 @@ def build_causal_chain(
     vehicle_text: str,
     stack_layers: dict | None = None,
     safety_doctrine: dict | None = None,
+    cf_result: dict | None = None,
 ) -> list[dict]:
     """
     Build a failure-sequence causal chain. When stack_layers is available the chain
@@ -1545,6 +1760,56 @@ def build_causal_chain(
     rc = stack_layers.get("derived_root_cause", root_cause) if stack_layers else root_cause
 
     stages = []
+
+    # Stage −1 — Contributing context nodes (inserted from cf_result)
+    if cf_result:
+        _env_sigs = cf_result.get("env_signals", [])
+        _hum_sigs = cf_result.get("human_signals", [])
+        _rc_changed = cf_result.get("root_cause_changed", False)
+
+        if _env_sigs:
+            _env_labels = list(dict.fromkeys(s["detail"] for s in _env_sigs))[:3]
+            stages.append({
+                "stage": "Contributing — Environment",
+                "description": (
+                    "Environmental conditions present as contributing context (NOT primary root cause): "
+                    + "; ".join(_env_labels) + ". "
+                    "These conditions influenced AV sensor or planning layers but did not independently cause the incident."
+                ),
+                "active": True, "terminal": False, "icon": "🌧️", "layer": "environment",
+                "layer_status": "partial_failure",
+                "is_contributing": True,
+            })
+        if _hum_sigs:
+            _hum_labels = list(dict.fromkeys(s["detail"] for s in _hum_sigs))[:3]
+            stages.append({
+                "stage": "Contributing — Human Behavior",
+                "description": (
+                    "Human behavior present as contributing context (NOT primary root cause): "
+                    + "; ".join(_hum_labels) + ". "
+                    "AV system failure takes precedence — human behavior is a secondary factor only."
+                ),
+                "active": True, "terminal": False, "icon": "🧑", "layer": "human_behavior",
+                "layer_status": "partial_failure",
+                "is_contributing": True,
+            })
+        if _rc_changed:
+            _orig_label = ROOT_CAUSE_LABELS.get(
+                cf_result.get("original_root_cause", ""),
+                cf_result.get("original_root_cause", "").replace("_", " ").title()
+            )
+            _new_label = ROOT_CAUSE_LABELS.get(root_cause, root_cause)
+            stages.append({
+                "stage": "Root Cause Reclassification",
+                "description": (
+                    f"Original AI classification ({_orig_label}) overridden — "
+                    f"AV stack failure was detected, making {_new_label} failure the correct primary root cause. "
+                    f"{_orig_label} has been moved to Contributing Factors."
+                ),
+                "active": True, "terminal": False, "icon": "🔄", "layer": None,
+                "layer_status": None,
+                "is_contributing": True,
+            })
 
     # Stage 0 — Environment (precondition)
     if _is_active(env_status):
@@ -1787,6 +2052,20 @@ def generate_report_draft(
         flags.append("Legal review flagged")
     flags_str = "; ".join(flags) if flags else "None"
 
+    # Build contributing factors string for the prompt
+    _cf_list = final.get("contributing_factors", [])
+    if _cf_list:
+        _cf_env   = [c["detail"] for c in _cf_list if c["category"] == "environment"]
+        _cf_human = [c["detail"] for c in _cf_list if c["category"] == "human_behavior"]
+        _cf_lines = []
+        if _cf_env:
+            _cf_lines.append("Environmental: " + "; ".join(_cf_env))
+        if _cf_human:
+            _cf_lines.append("Human Behavior: " + "; ".join(_cf_human))
+        contributing_factors_str = "\n".join(_cf_lines)
+    else:
+        contributing_factors_str = "None identified"
+
     prompt = f"""You are a professional AV safety investigator writing a formal incident report.
 Based on the following investigation data, write a structured incident report draft.
 
@@ -1799,20 +2078,29 @@ Based on the following investigation data, write a structured incident report dr
 --- ANALYSIS RESULTS ---
 Collision Type: {final.get('collision_type', 'Unknown')}
 Risk Level: {final.get('risk_level', 'Unknown')}
-Root Cause: {final.get('root_cause', 'Unknown')}
+Primary Root Cause: {final.get('root_cause', 'Unknown')} (AV system layer failure — must appear as primary)
+Contributing Factors (secondary context, NOT the root cause):
+{contributing_factors_str}
 AI Reasoning: {final.get('reasoning', '')}
 Liability Party: {party_label}
 Liability Confidence: {lib_conf_pct}%
 Liability Reasoning: {liability.get('reasoning', '')}
 Compliance Flags: {flags_str}
 
+IMPORTANT WRITING INSTRUCTIONS:
+- Root Cause MUST identify an AV system layer failure (perception, prediction, planning, or control) as primary.
+- Environment and human behavior appear ONLY under "Contributing Factors" — they are NEVER primary root causes when an AV layer failure exists.
+- If environment contributed, state it reduced sensor effectiveness (perception) or route accuracy (planning).
+- If human behavior contributed, state it as a secondary context factor the AV system failed to handle correctly.
+
 Write the report with these exact sections:
 1. INCIDENT SUMMARY (2-3 sentences)
 2. KEY FACTS (bullet list)
-3. ROOT CAUSE ANALYSIS (1-2 sentences)
-4. LIABILITY ASSESSMENT (2-3 sentences including confidence level)
-5. COMPLIANCE & NEXT STEPS (bullet list based on flags)
-6. INVESTIGATOR NOTE (one sentence on whether further review is required)
+3. ROOT CAUSE ANALYSIS (2-3 sentences — primary failure first, then contributing factors separately)
+4. CONTRIBUTING FACTORS (bullet list: environment / human behavior context only — omit if none)
+5. LIABILITY ASSESSMENT (2-3 sentences including confidence level)
+6. COMPLIANCE & NEXT STEPS (bullet list based on flags)
+7. INVESTIGATOR NOTE (one sentence on whether further review is required)
 
 Use professional, neutral language appropriate for legal and insurance review."""
 
@@ -1995,7 +2283,17 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     # Apply doctrine priority root cause
     if safety_doctrine.get("priority_root_cause"):
         final["root_cause"] = safety_doctrine["priority_root_cause"]
+    # ── Contributing Factors (normalizes root_cause to AV layer; extracts context) ─
+    cf_result = extract_contributing_factors(final, police_text, vehicle_text, stack_layers, safety_doctrine)
+    final["root_cause"] = cf_result["root_cause"]
+    final["contributing_factors"] = cf_result["contributing_factors"]
     liability   = compute_liability(final, police_text, vehicle_text, conflict_score, stack_layers, safety_doctrine)
+    # Contributing factors reduce confidence (they don't change party)
+    if cf_result["contributing_factors"]:
+        env_cf  = sum(1 for c in cf_result["contributing_factors"] if c["category"] == "environment")
+        hum_cf  = sum(1 for c in cf_result["contributing_factors"] if c["category"] == "human_behavior")
+        penalty = min(0.10, env_cf * 0.03 + hum_cf * 0.03)
+        liability["confidence"] = round(max(0.05, liability["confidence"] - penalty), 2)
     validation  = validate_and_correct(final, liability, police_text, vehicle_text)
     final       = validation["corrected_final"]
     liability   = validation["corrected_liability"]
@@ -2009,9 +2307,9 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     ))
     decision_trace = build_decision_trace(
         final, liability, police_text, vehicle_text, conflict_score,
-        all_policy_rules, validation, stack_layers, safety_doctrine,
+        all_policy_rules, validation, stack_layers, safety_doctrine, cf_result,
     )
-    causal_chain = build_causal_chain(final, police_text, vehicle_text, stack_layers, safety_doctrine)
+    causal_chain = build_causal_chain(final, police_text, vehicle_text, stack_layers, safety_doctrine, cf_result)
 
     with st.spinner("Generating incident report draft..."):
         try:
@@ -2050,6 +2348,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "uncertainty":     uncertainty,
         "stack_layers":    stack_layers,
         "safety_doctrine": safety_doctrine,
+        "cf_result":       cf_result,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -2072,8 +2371,9 @@ if "last_result" in st.session_state:
     causal_chain   = r["causal_chain"]
     validation     = r["validation"]
     uncertainty    = r["uncertainty"]
-    stack_layers   = r.get("stack_layers")
+    stack_layers    = r.get("stack_layers")
     safety_doctrine = r.get("safety_doctrine")
+    cf_result       = r.get("cf_result")
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -2250,6 +2550,99 @@ if "last_result" in st.session_state:
                             unsafe_allow_html=True)
     else:
         st.info("Stack layer analysis not available for this result.")
+
+    # ── CONTRIBUTING FACTORS ──────────────────────────────────────────────────
+    st.divider()
+    st.subheader("🔗 Root Cause & Contributing Factors")
+
+    _cf_list      = final.get("contributing_factors", [])
+    _cf_rc        = final.get("root_cause", "unclear")
+    _cf_rc_label  = ROOT_CAUSE_LABELS.get(_cf_rc, _cf_rc.replace("_", " ").title())
+    _cf_changed   = (cf_result or {}).get("root_cause_changed", False)
+    _cf_orig_rc   = (cf_result or {}).get("original_root_cause", _cf_rc)
+    _cf_orig_label = ROOT_CAUSE_LABELS.get(_cf_orig_rc, _cf_orig_rc.replace("_", " ").title())
+
+    # Primary root cause banner
+    _rc_bg    = "#e3f2fd"
+    _rc_color = "#0d47a1"
+    _rc_icon  = {"perception": "👁️", "prediction": "🔮", "planning": "🧠",
+                  "planning/prediction": "🧠", "control": "🔧"}.get(_cf_rc, "🔍")
+    st.markdown(
+        f"<div style='background:{_rc_bg};border-left:5px solid {_rc_color};"
+        f"border-radius:6px;padding:12px 18px;margin-bottom:10px'>"
+        f"<div style='font-size:0.72rem;font-weight:600;color:{_rc_color};letter-spacing:0.05em'>"
+        f"PRIMARY ROOT CAUSE (AV SYSTEM LAYER)</div>"
+        f"<div style='font-size:1.2rem;font-weight:700;color:{_rc_color};margin:4px 0 2px'>"
+        f"{_rc_icon} {_cf_rc_label} Failure</div>"
+        f"<div style='font-size:0.82rem;color:#1565c0'>"
+        f"Root cause is always an AV system layer — environment and human behavior "
+        f"appear as contributing factors only.</div></div>",
+        unsafe_allow_html=True,
+    )
+
+    # Reclassification notice
+    if _cf_changed:
+        st.markdown(
+            f"<div style='background:#fff8e1;border-left:4px solid #f9a825;"
+            f"border-radius:4px;padding:8px 14px;margin-bottom:10px;font-size:0.84rem'>"
+            f"🔄 <strong>Root cause reclassified:</strong> The AI initially classified the root cause as "
+            f"<strong>{_cf_orig_label}</strong>. Because an AV stack layer failure was detected, "
+            f"this has been corrected to <strong>{_cf_rc_label} failure</strong>. "
+            f"<em>{_cf_orig_label} has been moved to Contributing Factors below.</em></div>",
+            unsafe_allow_html=True,
+        )
+
+    # Contributing factors list
+    if _cf_list:
+        _cf_env_items   = [c for c in _cf_list if c["category"] == "environment"]
+        _cf_human_items = [c for c in _cf_list if c["category"] == "human_behavior"]
+
+        _cf_col1, _cf_col2 = st.columns(2) if (_cf_env_items and _cf_human_items) else (st.container(), None)
+
+        def _render_cf_group(container, items: list[dict], title: str, color: str, bg: str) -> None:
+            container.markdown(
+                f"<div style='font-weight:700;font-size:0.9rem;color:{color};"
+                f"margin:8px 0 6px'>{title}</div>",
+                unsafe_allow_html=True,
+            )
+            for item in items:
+                container.markdown(
+                    f"<div style='background:{bg};border-left:3px solid {color};"
+                    f"border-radius:4px;padding:6px 12px;margin-bottom:5px;font-size:0.84rem;color:#333'>"
+                    f"{item['icon']} {item['detail']}"
+                    f"<span style='font-size:0.7rem;color:{color};margin-left:8px;font-style:italic'>"
+                    f"(contributing factor — not primary cause)</span></div>",
+                    unsafe_allow_html=True,
+                )
+
+        if _cf_env_items and _cf_human_items:
+            with _cf_col1:
+                _render_cf_group(_cf_col1, _cf_env_items, "🌧️ Environment", "#1565c0", "#e3f2fd")
+            with _cf_col2:
+                _render_cf_group(_cf_col2, _cf_human_items, "🧑 Human Behavior", "#6a1b9a", "#f3e5f5")
+        elif _cf_env_items:
+            _render_cf_group(st, _cf_env_items, "🌧️ Environmental Contributing Factors", "#1565c0", "#e3f2fd")
+        elif _cf_human_items:
+            _render_cf_group(st, _cf_human_items, "🧑 Human Behavior Contributing Factors", "#6a1b9a", "#f3e5f5")
+
+        # Doctrine note
+        st.markdown(
+            "<div style='background:#fafafa;border:1px solid #e0e0e0;"
+            "border-radius:4px;padding:8px 12px;margin-top:10px;font-size:0.8rem;color:#555'>"
+            "⚖️ <strong>Investigation Principle:</strong> Contributing factors influence confidence levels "
+            "but do <em>not</em> override the primary root cause or change the liable party. "
+            "They are recorded for completeness and context.</div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            "<div style='background:#f1f8e9;border-left:4px solid #558b2f;"
+            "border-radius:4px;padding:10px 14px;font-size:0.85rem;color:#33691e'>"
+            "✅ <strong>No contributing factors identified.</strong> "
+            "The primary root cause is self-contained — no environmental or human behavior "
+            "context was detected that would add secondary influence.</div>",
+            unsafe_allow_html=True,
+        )
 
     # ── SAFETY DOCTRINE VIOLATIONS ────────────────────────────────────────────
     st.divider()
