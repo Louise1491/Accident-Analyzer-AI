@@ -231,6 +231,7 @@ def compute_liability(
     vehicle_text: str,
     conflict_score: int,
     stack_layers: dict | None = None,
+    safety_doctrine: dict | None = None,
 ) -> dict:
     root_cause = final.get("root_cause", "").lower()
     combined = (police_text + " " + vehicle_text).lower()
@@ -355,6 +356,40 @@ def compute_liability(
             reasoning_parts.append(
                 "Environmental conditions appear to be the dominant factor with no clear AV "
                 "or human fault signal — determination remains unclear pending further investigation."
+            )
+
+    # ── Safety doctrine overrides (highest priority rules) ────────────────────
+    if safety_doctrine and safety_doctrine.get("av_violated_doctrine"):
+        _human_contrib = human_caused
+        _critical_count = safety_doctrine.get("critical_count", 0)
+        # AV violated safety doctrine → AV is always primary
+        if _human_contrib:
+            # Human contributed but AV still violated doctrine → shared, with AV as primary
+            if party != "shared":
+                party = "shared"
+                rules_fired.append("AV violated safety doctrine AND human contributed → Shared (AV primary)")
+                reasoning_parts.append(
+                    "The autonomous system violated one or more safety doctrine principles "
+                    "(e.g., failure to protect VRU, unknown object handling, or post-impact motion). "
+                    "Although human behavior contributed to incident conditions, AV doctrine violations "
+                    "make the autonomous system the primary responsible party."
+                )
+        else:
+            # No human contribution — AV alone violated doctrine
+            party = "av"
+            rules_fired.append(f"AV violated safety doctrine ({_critical_count} critical violation(s)) → AV responsible")
+            reasoning_parts.append(
+                "The autonomous system violated fundamental safety doctrine principles. "
+                "Under AV safety doctrine, a system that fails to apply mandated precautionary "
+                "behaviors (VRU protection, unknown object handling, post-impact stop) is "
+                "attributed full primary liability regardless of other circumstances."
+            )
+        # Human behavior can only be 'contributing factor', not primary root cause,
+        # when AV violated doctrine
+        if human_caused and party in ("shared",):
+            reasoning_parts.append(
+                "Note: Human behavior is assessed as a contributing factor only — "
+                "it does not override or reduce AV doctrine responsibility."
             )
 
     if party == "unclear" and not rules_fired:
@@ -610,6 +645,212 @@ def analyze_av_stack_layers(
     }
 
 
+def apply_safety_doctrine(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+    stack_layers: dict | None = None,
+) -> dict:
+    """
+    Evaluate the incident against AV safety doctrine and traffic right-of-way rules.
+    Returns violations, overrides, and a doctrine-derived root cause when applicable.
+    """
+    combined = (police_text + " " + vehicle_text).lower()
+
+    violations: list[dict] = []
+    right_of_way_violations: list[str] = []
+
+    # ── Signal detection ─────────────────────────────────────────────────────
+    vru_involved = any(k in combined for k in [
+        "pedestrian", "cyclist", "bicycle", "child", "motorcyclist", "scooter",
+        "wheelchair", "runner", "jogger",
+    ])
+    unknown_object = any(k in combined for k in [
+        "unknown object", "unidentified object", "unclassified", "unclassified object",
+        "object not classified", "unknown obstacle", "unidentified obstacle",
+        "misclassified", "misclassification", "low classification confidence",
+        "low confidence classification", "uncertain classification",
+    ])
+    low_confidence_class = any(k in combined for k in [
+        "low confidence", "low classification", "confidence threshold",
+        "below threshold", "uncertain class",
+    ])
+    continued_motion = any(k in combined for k in [
+        "continued moving", "continued forward", "dragged", "did not stop after",
+        "continued after impact", "continued motion", "secondary impact",
+        "continued after collision", "run over twice", "moved after",
+    ])
+    turning_vehicle = any(k in combined for k in [
+        "turning", "left turn", "right turn", "making a turn", "turning maneuver",
+        "turn signal", "executing a turn",
+    ])
+    pedestrian_crossing = any(k in combined for k in [
+        "crosswalk", "crossing", "jaywalking", "mid-block", "outside crosswalk",
+        "crossing the road", "crossing the street",
+    ])
+    post_impact_motion = any(k in combined for k in [
+        "dragged", "run over", "secondary", "continued past impact",
+        "vehicle continued", "did not stop", "failure to stop after",
+    ])
+    no_slow_unknown = unknown_object and not any(k in combined for k in [
+        "slowed", "stopped", "decelerated", "came to a stop",
+    ])
+
+    # ── Rule 1: Unknown / low-confidence object + collision → perception failure ─
+    if unknown_object:
+        violations.append({
+            "rule": "Unknown Object Not Treated as Hazard",
+            "detail": (
+                "An unclassified or low-confidence object was present. "
+                "Safety doctrine requires the system to treat any unclassified object as HIGH risk "
+                "and immediately decelerate or stop. Failure to do so is a perception policy violation."
+            ),
+            "severity": "critical",
+            "layer_affected": "perception",
+            "icon": "❌",
+        })
+    elif low_confidence_class:
+        violations.append({
+            "rule": "Low Classification Confidence — Incorrect Risk Assignment",
+            "detail": (
+                "Object was classified with low confidence. Safety doctrine mandates any "
+                "uncertain classification must default to HIGH risk category. "
+                "Evidence suggests the system did not apply this precautionary principle."
+            ),
+            "severity": "major",
+            "layer_affected": "perception",
+            "icon": "⚠️",
+        })
+
+    # ── Rule 2: Continued motion after impact → control failure ──────────────
+    if continued_motion or post_impact_motion:
+        violations.append({
+            "rule": "Continued Motion After Impact Detected",
+            "detail": (
+                "Evidence indicates the vehicle continued moving after initial impact. "
+                "Safety doctrine requires immediate cessation of motion post-impact "
+                "to prevent secondary harm (dragging, secondary strikes)."
+            ),
+            "severity": "critical",
+            "layer_affected": "control",
+            "icon": "❌",
+        })
+
+    # ── Rule 3: VRU not given highest priority ────────────────────────────────
+    if vru_involved:
+        # Check if AV failed to protect VRU (any AV failure signal present)
+        av_failed_near_vru = stack_layers and any(
+            stack_layers.get(l, {}).get("status") in ("failure", "partial_failure")
+            for l in ["perception", "prediction", "planning", "control"]
+        )
+        if av_failed_near_vru or any(k in combined for k in [
+            "failed to brake", "did not stop", "no response", "failed to yield",
+            "did not yield", "no warning", "did not detect",
+        ]):
+            violations.append({
+                "rule": "Failure to Protect Vulnerable Road User (VRU)",
+                "detail": (
+                    "A pedestrian, cyclist, or other VRU was involved. "
+                    "Safety doctrine mandates VRUs receive highest avoidance priority — "
+                    "the system must apply maximum braking and yield unconditionally. "
+                    "Evidence suggests this priority was not enforced."
+                ),
+                "severity": "critical",
+                "layer_affected": "planning",
+                "icon": "❌",
+            })
+
+    # ── Rule 4: Unknown obstacle — must slow/stop immediately ─────────────────
+    if no_slow_unknown:
+        violations.append({
+            "rule": "Unknown Obstacle — Failure to Decelerate",
+            "detail": (
+                "An unidentified obstacle was present and the system did not slow or stop "
+                "before contact. Safety doctrine requires any unclassifiable obstacle to trigger "
+                "an immediate precautionary deceleration."
+            ),
+            "severity": "major",
+            "layer_affected": "planning",
+            "icon": "⚠️",
+        })
+
+    # ── Rule 5: Right-of-way — pedestrian crossing (any location) ────────────
+    if pedestrian_crossing and vru_involved:
+        row_detail = "Pedestrian was crossing (including outside marked crosswalk). Safety doctrine grants pedestrians right-of-way in all crossing scenarios — AV must yield."
+        right_of_way_violations.append(row_detail)
+        if turning_vehicle:
+            violations.append({
+                "rule": "Right-of-Way Violation — Turning Vehicle vs. Pedestrian",
+                "detail": (
+                    "Vehicle was executing a turn while a pedestrian was crossing. "
+                    "Traffic law and AV safety doctrine require a turning vehicle to yield "
+                    "unconditionally to crossing pedestrians regardless of crosswalk location."
+                ),
+                "severity": "major",
+                "layer_affected": "planning",
+                "icon": "❌",
+            })
+        else:
+            violations.append({
+                "rule": "Right-of-Way Violation — Pedestrian Crossing",
+                "detail": row_detail,
+                "severity": "major",
+                "layer_affected": "planning",
+                "icon": "⚠️",
+            })
+
+    # ── Rule 6: Turning vehicle vs. cyclist going straight ────────────────────
+    if turning_vehicle and any(k in combined for k in ["cyclist", "bicycle", "bike"]):
+        row_detail = "Vehicle turning while cyclist was proceeding straight. AV must yield to straight-moving cyclists during any turning maneuver."
+        right_of_way_violations.append(row_detail)
+        violations.append({
+            "rule": "Right-of-Way Violation — Turning Vehicle vs. Cyclist",
+            "detail": row_detail,
+            "severity": "major",
+            "layer_affected": "planning",
+            "icon": "❌",
+        })
+
+    # ── Determine if AV violated safety doctrine ──────────────────────────────
+    av_violated_doctrine = len(violations) > 0
+    critical_violations  = [v for v in violations if v["severity"] == "critical"]
+
+    # ── Derive doctrine priority root cause ───────────────────────────────────
+    # System failure always takes precedence over human error
+    priority_root_cause: str | None = None
+    if av_violated_doctrine:
+        affected_layers = {v["layer_affected"] for v in violations}
+        if "perception" in affected_layers and "planning" in affected_layers:
+            priority_root_cause = "planning/prediction"
+        elif "perception" in affected_layers:
+            priority_root_cause = "perception"
+        elif "planning" in affected_layers:
+            priority_root_cause = "planning"
+        elif "control" in affected_layers:
+            priority_root_cause = "control"
+
+    # ── Build overrides dict ──────────────────────────────────────────────────
+    overrides = {
+        "perception_to_failure": unknown_object,
+        "control_to_failure":    continued_motion or post_impact_motion,
+        "risk_to_high":          vru_involved,
+    }
+
+    return {
+        "violations":             violations,
+        "right_of_way_violations": right_of_way_violations,
+        "overrides":              overrides,
+        "vru_involved":           vru_involved,
+        "unknown_object":         unknown_object,
+        "low_confidence_class":   low_confidence_class,
+        "continued_motion":       continued_motion or post_impact_motion,
+        "turning_vru_conflict":   turning_vehicle and vru_involved,
+        "av_violated_doctrine":   av_violated_doctrine,
+        "critical_count":         len(critical_violations),
+        "priority_root_cause":    priority_root_cause,
+    }
+
+
 def compute_workflow_decisions(final: dict, liability: dict, conflict_score: int) -> dict:
     """Rule-based operational decision flags."""
     party      = liability.get("party", "unclear")
@@ -840,6 +1081,7 @@ def build_decision_trace(
     all_policy_rules: list,
     validation: dict | None = None,
     stack_layers: dict | None = None,
+    safety_doctrine: dict | None = None,
 ) -> list[dict]:
     """
     Build a step-by-step reasoning chain from observed facts → liability conclusion.
@@ -1073,6 +1315,45 @@ def build_decision_trace(
         "evidence": _evidence_for_step(police_text, vehicle_text, rc_ev_kws),
     })
 
+    # ── Step 8b — Safety Doctrine & Right-of-Way Check ───────────────────────
+    if safety_doctrine:
+        _violations = safety_doctrine.get("violations", [])
+        _row_violations = safety_doctrine.get("right_of_way_violations", [])
+        if _violations:
+            sev_counts = {"critical": 0, "major": 0, "minor": 0}
+            for v in _violations:
+                sev_counts[v["severity"]] = sev_counts.get(v["severity"], 0) + 1
+            _summary_parts = []
+            if sev_counts["critical"]:
+                _summary_parts.append(f"**{sev_counts['critical']} critical**")
+            if sev_counts["major"]:
+                _summary_parts.append(f"{sev_counts['major']} major")
+            _violation_names = "; ".join(v["rule"] for v in _violations[:3])
+            trace.append({
+                "step": 9, "icon": "🛡️",
+                "label": "Safety Doctrine Check",
+                "detail": (
+                    f"**{len(_violations)} safety doctrine violation(s) detected** "
+                    f"({', '.join(_summary_parts)}): {_violation_names}. "
+                    "AV safety doctrine requires precautionary behavior that supersedes standard "
+                    "traffic rules — violations directly influence liability attribution."
+                ),
+                "evidence": _evidence_for_step(police_text, vehicle_text, [
+                    "pedestrian", "unknown", "continued", "dragged", "misclassif",
+                    "unclassified", "secondary", "turning", "crossing",
+                ]),
+            })
+        else:
+            trace.append({
+                "step": 9, "icon": "✅",
+                "label": "Safety Doctrine Check",
+                "detail": (
+                    "No safety doctrine violations detected. "
+                    "AV behavior appears consistent with mandated precautionary principles — "
+                    "unknown object handling, VRU protection, and post-impact stop rules were not triggered."
+                ),
+                "evidence": [],
+            })
     # ── Step 9 — Risk Level Assessment ──────────────────────────────────────
     risk_kws = {
         "high":   ["fatal", "killed", "serious injury", "pedestrian", "severe", "critical",
@@ -1206,6 +1487,7 @@ def build_causal_chain(
     police_text: str,
     vehicle_text: str,
     stack_layers: dict | None = None,
+    safety_doctrine: dict | None = None,
 ) -> list[dict]:
     """
     Build a failure-sequence causal chain. When stack_layers is available the chain
@@ -1406,6 +1688,57 @@ def build_causal_chain(
             "layer_status": ctrl_status,
         })
 
+    # Stage 5b — Safety Doctrine Violation (inserted before collision when applicable)
+    if safety_doctrine and safety_doctrine.get("av_violated_doctrine"):
+        _viols = safety_doctrine.get("violations", [])
+        _has_unknown_obj = safety_doctrine.get("unknown_object", False)
+        _has_continued   = safety_doctrine.get("continued_motion", False)
+        _has_vru         = safety_doctrine.get("vru_involved", False)
+        _has_turning_vru = safety_doctrine.get("turning_vru_conflict", False)
+
+        if _has_unknown_obj:
+            stages.append({
+                "stage": "Misclassification / Unknown Object",
+                "description": (
+                    "System encountered an unclassified object and failed to apply the precautionary "
+                    "'treat as HIGH risk' protocol — incorrect assumption propagated to planning."
+                ),
+                "active": True, "terminal": False, "icon": "🔬", "layer": "perception",
+                "layer_status": "failure",
+            })
+
+        if _has_turning_vru:
+            stages.append({
+                "stage": "Right-of-Way Violation",
+                "description": (
+                    "Vehicle violated right-of-way rules by failing to yield to a pedestrian or "
+                    "cyclist — a safety doctrine breach in the planning layer."
+                ),
+                "active": True, "terminal": False, "icon": "🚸", "layer": "planning",
+                "layer_status": "failure",
+            })
+        elif _has_vru and len(_viols) > 0:
+            stages.append({
+                "stage": "VRU Protection Rule Violated",
+                "description": (
+                    "A vulnerable road user (pedestrian, cyclist) was present and the system failed "
+                    "to apply maximum-priority avoidance — the planning module did not yield as mandated."
+                ),
+                "active": True, "terminal": False, "icon": "🚸", "layer": "planning",
+                "layer_status": "failure",
+            })
+
+        if _has_continued:
+            stages.append({
+                "stage": "Continued Motion After Impact",
+                "description": (
+                    "Vehicle continued moving after initial impact (dragging, secondary strike). "
+                    "Safety doctrine requires immediate halt — this is a control layer failure."
+                ),
+                "active": True, "terminal": False, "icon": "🚨", "layer": "control",
+                "layer_status": "failure",
+            })
+
     # Stage 6 — Collision (terminal)
     severity_note = {
         "high":   "High-severity impact — injuries, fatalities, or significant property damage reported.",
@@ -1418,6 +1751,18 @@ def build_causal_chain(
         "active": True, "terminal": True, "icon": "💥", "layer": None,
         "layer_status": None,
     })
+
+    # Stage 7 — Post-impact (secondary harm when continued motion detected)
+    if safety_doctrine and safety_doctrine.get("continued_motion"):
+        stages.append({
+            "stage": "Secondary Harm (Post-Impact)",
+            "description": (
+                "Post-impact motion caused secondary harm (dragging, additional strikes). "
+                "This is preventable under AV safety doctrine's mandatory post-impact stop rule."
+            ),
+            "active": True, "terminal": True, "icon": "🩸", "layer": "control",
+            "layer_status": "failure",
+        })
 
     return stages
 
@@ -1630,12 +1975,27 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     conflict_score, conflicts = compute_conflict(police_adj, vehicle_adj)
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
-    # ── AV Stack Layer Analysis (runs before liability so it can influence it) ─
+    # ── AV Stack Layer Analysis ──────────────────────────────────────────────
     stack_layers = analyze_av_stack_layers(final, police_text, vehicle_text)
-    # Override root cause in final with the stack-derived determination
     if stack_layers.get("derived_root_cause") and stack_layers["derived_root_cause"] != "unknown":
         final["root_cause"] = stack_layers["derived_root_cause"]
-    liability   = compute_liability(final, police_text, vehicle_text, conflict_score, stack_layers)
+    # ── Safety Doctrine (runs after stack analysis, overrides layers when needed) ─
+    safety_doctrine = apply_safety_doctrine(final, police_text, vehicle_text, stack_layers)
+    # Apply safety doctrine overrides to stack_layers
+    if safety_doctrine["overrides"]["perception_to_failure"]:
+        stack_layers["perception"]["status"] = "failure"
+        if "perception" not in stack_layers.get("failed_layers", []):
+            stack_layers.setdefault("failed_layers", []).append("perception")
+    if safety_doctrine["overrides"]["control_to_failure"]:
+        stack_layers["control"]["status"] = "failure"
+        if "control" not in stack_layers.get("failed_layers", []):
+            stack_layers.setdefault("failed_layers", []).append("control")
+    if safety_doctrine["overrides"]["risk_to_high"]:
+        final["risk_level"] = "high"
+    # Apply doctrine priority root cause
+    if safety_doctrine.get("priority_root_cause"):
+        final["root_cause"] = safety_doctrine["priority_root_cause"]
+    liability   = compute_liability(final, police_text, vehicle_text, conflict_score, stack_layers, safety_doctrine)
     validation  = validate_and_correct(final, liability, police_text, vehicle_text)
     final       = validation["corrected_final"]
     liability   = validation["corrected_liability"]
@@ -1649,9 +2009,9 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     ))
     decision_trace = build_decision_trace(
         final, liability, police_text, vehicle_text, conflict_score,
-        all_policy_rules, validation, stack_layers,
+        all_policy_rules, validation, stack_layers, safety_doctrine,
     )
-    causal_chain = build_causal_chain(final, police_text, vehicle_text, stack_layers)
+    causal_chain = build_causal_chain(final, police_text, vehicle_text, stack_layers, safety_doctrine)
 
     with st.spinner("Generating incident report draft..."):
         try:
@@ -1689,6 +2049,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "validation":      validation,
         "uncertainty":     uncertainty,
         "stack_layers":    stack_layers,
+        "safety_doctrine": safety_doctrine,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -1712,6 +2073,7 @@ if "last_result" in st.session_state:
     validation     = r["validation"]
     uncertainty    = r["uncertainty"]
     stack_layers   = r.get("stack_layers")
+    safety_doctrine = r.get("safety_doctrine")
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -1889,6 +2251,122 @@ if "last_result" in st.session_state:
     else:
         st.info("Stack layer analysis not available for this result.")
 
+    # ── SAFETY DOCTRINE VIOLATIONS ────────────────────────────────────────────
+    st.divider()
+    st.subheader("🛡️ Safety Doctrine & Right-of-Way")
+
+    if safety_doctrine:
+        _viols = safety_doctrine.get("violations", [])
+        _row_viols = safety_doctrine.get("right_of_way_violations", [])
+        _av_violated = safety_doctrine.get("av_violated_doctrine", False)
+
+        # Summary banner
+        if _av_violated:
+            _crit_count = safety_doctrine.get("critical_count", 0)
+            _banner_color = "#8B0000" if _crit_count > 0 else "#b8520a"
+            _banner_bg    = "#ffe4e1" if _crit_count > 0 else "#fff3e0"
+            st.markdown(
+                f"<div style='background:{_banner_bg};border-left:5px solid {_banner_color};"
+                f"border-radius:6px;padding:10px 16px;margin-bottom:12px'>"
+                f"<span style='font-size:1.1rem;font-weight:700;color:{_banner_color}'>"
+                f"⛔ {len(_viols)} Doctrine Violation(s) Detected</span>"
+                f"<span style='font-size:0.85rem;color:{_banner_color};margin-left:12px'>"
+                f"({_crit_count} critical) — AV Safety Doctrine Has Been Violated</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                "<div style='background:#e8f5e9;border-left:5px solid #2e7d32;"
+                "border-radius:6px;padding:10px 16px;margin-bottom:12px'>"
+                "<span style='font-size:1rem;font-weight:600;color:#1b5e20'>"
+                "✅ No Safety Doctrine Violations Detected</span>"
+                "<span style='font-size:0.85rem;color:#388e3c;margin-left:12px'>"
+                "AV behavior is consistent with mandated safety principles.</span>"
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Signal flags summary row
+        _flags = [
+            ("VRU Involved",       safety_doctrine.get("vru_involved",         False), "🚸", "#e53935"),
+            ("Unknown Object",     safety_doctrine.get("unknown_object",        False), "❓", "#f57c00"),
+            ("Low-Conf Class",     safety_doctrine.get("low_confidence_class",  False), "🔬", "#fb8c00"),
+            ("Continued Motion",   safety_doctrine.get("continued_motion",      False), "🚨", "#c62828"),
+            ("Turning-VRU Conflict", safety_doctrine.get("turning_vru_conflict", False), "↩️",  "#6a1b9a"),
+        ]
+        _flag_cols = st.columns(len(_flags))
+        for _fc, (_flabel, _fval, _ficon, _fcolor) in zip(_flag_cols, _flags):
+            _fg  = _fcolor if _fval else "#9e9e9e"
+            _bg  = "#fff8e1" if _fval else "#f5f5f5"
+            _border = _fcolor if _fval else "#e0e0e0"
+            _fc.markdown(
+                f"<div style='background:{_bg};border:1px solid {_border};"
+                f"border-radius:6px;padding:8px 6px;text-align:center'>"
+                f"<div style='font-size:1.3rem'>{_ficon}</div>"
+                f"<div style='font-size:0.72rem;font-weight:600;color:{_fg}'>{_flabel}</div>"
+                f"<div style='font-size:0.9rem;font-weight:700;color:{_fg}'>"
+                f"{'YES' if _fval else 'No'}</div></div>",
+                unsafe_allow_html=True,
+            )
+
+        # Per-violation cards
+        if _viols:
+            st.markdown(
+                "<p style='margin:16px 0 8px 0;font-weight:600;font-size:0.95rem'>"
+                "Violation Details</p>",
+                unsafe_allow_html=True,
+            )
+            _sev_colors = {
+                "critical": ("#8B0000", "#ffe4e1", "🔴"),
+                "major":    ("#b8520a", "#fff3e0", "🟠"),
+                "minor":    ("#5c5c00", "#fffff0", "🟡"),
+            }
+            for _v in _viols:
+                _sev = _v.get("severity", "minor")
+                _sc, _sbg, _sbullet = _sev_colors.get(_sev, ("#444", "#f9f9f9", "⚪"))
+                with st.expander(
+                    f"{_v['icon']} {_v['rule']}  —  "
+                    f"{_sbullet} {_sev.upper()} · Layer: {_v['layer_affected'].upper()}",
+                    expanded=(_sev == "critical"),
+                ):
+                    st.markdown(
+                        f"<div style='background:{_sbg};border-left:4px solid {_sc};"
+                        f"border-radius:4px;padding:10px 14px;font-size:0.88rem;color:#333'>"
+                        f"{_v['detail']}</div>",
+                        unsafe_allow_html=True,
+                    )
+
+        # Right-of-way violations
+        if _row_viols:
+            st.markdown(
+                "<p style='margin:14px 0 6px 0;font-weight:600;font-size:0.9rem'>"
+                "🚦 Right-of-Way Rules</p>",
+                unsafe_allow_html=True,
+            )
+            for _rv in _row_viols:
+                st.markdown(
+                    f"<div style='background:#fce4ec;border-left:4px solid #c62828;"
+                    f"border-radius:4px;padding:8px 12px;font-size:0.84rem;"
+                    f"color:#333;margin-bottom:6px'>{_rv}</div>",
+                    unsafe_allow_html=True,
+                )
+
+        # Doctrine precedence note
+        if _av_violated:
+            st.markdown(
+                "<div style='background:#f3e5f5;border-left:4px solid #6a1b9a;"
+                "border-radius:4px;padding:8px 12px;font-size:0.82rem;"
+                "color:#4a148c;margin-top:10px'>"
+                "⚖️ <strong>Doctrine Precedence:</strong> AV system failures always supersede "
+                "human behavior as root cause. When the AV violated safety doctrine, "
+                "human error is at most a <em>contributing factor</em>, never the primary cause."
+                "</div>",
+                unsafe_allow_html=True,
+            )
+    else:
+        st.info("Safety doctrine analysis not available for this result.")
+
     # ── UNCERTAINTY LEVEL ────────────────────────────────────────────────────
     st.divider()
     st.subheader("🌫️ Uncertainty Level")
@@ -2029,14 +2507,14 @@ if "last_result" in st.session_state:
         st.markdown(
             "Step-by-step reasoning chain showing how the system moved from observed facts to the liability conclusion."
         )
-        for item in decision_trace:
-            is_conclusion = item["step"] == len(decision_trace)
+        for step_i, item in enumerate(decision_trace, 1):
+            is_conclusion = step_i == len(decision_trace)
             step_color = "#d62728" if is_conclusion else "#1f77b4"
             with st.container(border=True):
                 col_num, col_body = st.columns([1, 11])
                 col_num.markdown(
                     f"<div style='font-size:1.3rem;font-weight:700;color:{step_color};text-align:center'>"
-                    f"{item['icon']}<br><small style='font-size:0.7rem'>Step {item['step']}</small></div>",
+                    f"{item['icon']}<br><small style='font-size:0.7rem'>Step {step_i}</small></div>",
                     unsafe_allow_html=True,
                 )
                 col_body.markdown(f"**{item['label']}**")
