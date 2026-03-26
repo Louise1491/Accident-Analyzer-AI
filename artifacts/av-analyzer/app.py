@@ -2112,6 +2112,76 @@ Use professional, neutral language appropriate for legal and insurance review.""
     return response.choices[0].message.content.strip()
 
 
+def generate_inferred_system_report(client: openai.OpenAI, narrative_text: str) -> dict:
+    """
+    Given a single narrative (police/DMV/witness report), produce a constrained
+    inferred vehicle system report using only traffic logic. Every statement is
+    tagged [Inferred]. Returns inferred_text, confidence, confidence_reasoning,
+    inference_basis, and inference_count.
+    """
+    prompt = f"""You are an AV safety analyst reconstructing vehicle system behavior from a narrative report.
+Based ONLY on the narrative below, generate a constrained inferred vehicle system report.
+
+STRICT RULES:
+1. Every statement MUST begin with the tag [Inferred]
+2. Base ALL inferences on: right-of-way rules, lane rules, pedestrian priority, motion physics, signal logic — NEVER on assumed sensor values
+3. Do NOT invent specific sensor values (e.g., "lidar detected at 2.3m", "sensor confidence 0.7"). If no sensor data is in the source, write "[Inferred] No sensor data is available in source materials."
+4. Use ONLY neutral epistemic language: "likely", "inferred", "no evidence of", "consistent with", "cannot be confirmed from available data"
+5. Generate 6–10 bullet points, each on its own line starting with [Inferred]
+6. Do NOT copy verbatim sentences from the source — reformulate as system-behavior language
+
+After the inferred bullet list, output these three lines EXACTLY as shown (no extra text):
+CONFIDENCE: <high|medium|low>
+REASONING: <1-2 sentences explaining the confidence level>
+BASIS: <comma-separated list of traffic logic rules or principles used>
+
+Confidence levels:
+- high: Narrative clearly establishes what happened (e.g., crosswalk strike, right-of-way violation, signal state mentioned)
+- medium: Partial evidence allows reasonable assumptions but key facts are missing
+- low: Narrative is too sparse or vague — few traffic logic anchors available
+
+NARRATIVE:
+{narrative_text}"""
+
+    response = client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": prompt}],
+        temperature=0.2,
+    )
+    raw = response.choices[0].message.content.strip()
+
+    # ── Parse the structured output ───────────────────────────────────────────
+    inferred_lines: list[str] = []
+    confidence         = "medium"
+    confidence_reasoning = ""
+    inference_basis: list[str] = []
+
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("CONFIDENCE:"):
+            val = stripped.removeprefix("CONFIDENCE:").strip().lower()
+            if val in ("high", "medium", "low"):
+                confidence = val
+        elif stripped.startswith("REASONING:"):
+            confidence_reasoning = stripped.removeprefix("REASONING:").strip()
+        elif stripped.startswith("BASIS:"):
+            raw_basis = stripped.removeprefix("BASIS:").strip()
+            inference_basis = [b.strip() for b in raw_basis.split(",") if b.strip()]
+        elif stripped.startswith("[Inferred]"):
+            inferred_lines.append(stripped)
+
+    inferred_text = "\n".join(inferred_lines) if inferred_lines else raw
+
+    return {
+        "inferred_text":          inferred_text,
+        "confidence":             confidence,
+        "confidence_reasoning":   confidence_reasoning,
+        "inference_basis":        inference_basis,
+        "inference_count":        len(inferred_lines),
+        "raw_output":             raw,
+    }
+
+
 def compute_insights(incidents: list) -> dict:
     n = len(incidents)
     if n == 0:
@@ -2211,38 +2281,98 @@ with st.sidebar:
 
 # ── INPUT SECTION ──────────────────────────────────────────────────────────────
 st.subheader("📋 Incident Reports")
+
+# ── Mode selector ─────────────────────────────────────────────────────────────
+_mode_options = [
+    "🔍 Dual Source — Police + Vehicle System Report",
+    "📋 Single Source — DMV / Narrative Only (generates inferred system report)",
+]
+_mode_sel = st.radio(
+    "Input mode",
+    _mode_options,
+    label_visibility="collapsed",
+    horizontal=True,
+    key="input_mode",
+)
+single_source_mode = _mode_sel.startswith("📋")
+
+if single_source_mode:
+    st.markdown(
+        "<div style='background:#e8f4fd;border-left:4px solid #1565c0;"
+        "border-radius:4px;padding:8px 14px;margin:6px 0 12px;font-size:0.84rem;color:#1565c0'>"
+        "🤖 <strong>Single-source mode:</strong> Paste only a police report, DMV narrative, or witness account. "
+        "The system will <em>infer</em> likely vehicle behavior using traffic logic — "
+        "no sensor values will be assumed or hallucinated. All inferences are tagged <strong>[Inferred]</strong>."
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
 col_left, col_right = st.columns(2)
 
 with col_left:
-    st.markdown("**🗂 Police Report**")
+    _police_label = "**🗂 Police / DMV Report**" if single_source_mode else "**🗂 Police Report**"
+    st.markdown(_police_label)
     police_text = st.text_area(
         "police_report", label_visibility="collapsed",
         placeholder=(
             "e.g. Officers arrived at the scene at 14:32. The AV struck a pedestrian "
             "in the crosswalk. Driver reported the system gave no warning before impact. "
             "Road conditions were dry and visibility was clear."
+        ) if not single_source_mode else (
+            "e.g. DMV Report Case #2024-0441: Vehicle collided with pedestrian at intersection of 5th Ave and Main St. "
+            "Pedestrian was in crosswalk with walk signal active. Vehicle failed to yield. "
+            "No pre-collision braking observed by witnesses. Posted speed limit: 25 mph."
         ),
-        height=200, key="police",
+        height=220, key="police",
     )
 
 with col_right:
-    st.markdown("**🖥 Vehicle System Report**")
-    vehicle_text = st.text_area(
-        "vehicle_report", label_visibility="collapsed",
-        placeholder=(
-            "e.g. System log shows lidar detected obstruction at 2.1s before impact. "
-            "Emergency braking was triggered but deceleration was insufficient. "
-            "Sensor fusion pipeline flagged a latency spike of 340ms prior to event."
-        ),
-        height=200, key="vehicle",
-    )
+    if single_source_mode:
+        st.markdown("**🤖 Inferred System Report** *(generated after analysis)*")
+        st.markdown(
+            "<div style='background:#f5f5f5;border:1px dashed #bdbdbd;border-radius:6px;"
+            "height:185px;display:flex;align-items:center;justify-content:center;"
+            "color:#9e9e9e;font-size:0.85rem;padding:16px;text-align:center'>"
+            "The vehicle system behavior report will be inferred from the narrative above. "
+            "It will appear here after you run the investigation."
+            "</div>",
+            unsafe_allow_html=True,
+        )
+        vehicle_text = ""
+    else:
+        st.markdown("**🖥 Vehicle System Report**")
+        vehicle_text = st.text_area(
+            "vehicle_report", label_visibility="collapsed",
+            placeholder=(
+                "e.g. System log shows lidar detected obstruction at 2.1s before impact. "
+                "Emergency braking was triggered but deceleration was insufficient. "
+                "Sensor fusion pipeline flagged a latency spike of 340ms prior to event."
+            ),
+            height=220, key="vehicle",
+        )
 
-can_run = bool(police_text.strip()) and bool(vehicle_text.strip())
-if not can_run:
-    st.caption("Fill in both reports to run the analysis.")
+if single_source_mode:
+    can_run = bool(police_text.strip())
+    if not can_run:
+        st.caption("Paste a police report, DMV narrative, or witness account to run the analysis.")
+else:
+    can_run = bool(police_text.strip()) and bool(vehicle_text.strip())
+    if not can_run:
+        st.caption("Fill in both reports to run the analysis.")
 
 if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     client = openai.OpenAI(api_key=api_key)
+
+    # ── Single-source mode: generate inferred vehicle report first ────────────
+    inferred_report: dict | None = None
+    if single_source_mode:
+        with st.spinner("Inferring vehicle system behavior from narrative (traffic logic only)..."):
+            try:
+                inferred_report = generate_inferred_system_report(client, police_text)
+                vehicle_text = inferred_report["inferred_text"]
+            except Exception as e:
+                st.error(f"Failed to generate inferred system report: {e}")
+                st.stop()
 
     with st.spinner("Analyzing police report..."):
         try:
@@ -2348,7 +2478,9 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "uncertainty":     uncertainty,
         "stack_layers":    stack_layers,
         "safety_doctrine": safety_doctrine,
-        "cf_result":       cf_result,
+        "cf_result":        cf_result,
+        "inferred_report":  inferred_report,
+        "analysis_mode":    "single" if single_source_mode else "dual",
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -2374,6 +2506,8 @@ if "last_result" in st.session_state:
     stack_layers    = r.get("stack_layers")
     safety_doctrine = r.get("safety_doctrine")
     cf_result       = r.get("cf_result")
+    inferred_report = r.get("inferred_report")
+    analysis_mode   = r.get("analysis_mode", "dual")
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -2381,6 +2515,109 @@ if "last_result" in st.session_state:
         "root_cause": "Root Cause", "confidence": "Confidence"
     }
     conflict_fields = {c[1] for c in conflicts}
+
+    # ── INFERRED SYSTEM REPORT (single-source mode only) ─────────────────────
+    if analysis_mode == "single" and inferred_report:
+        st.divider()
+        st.subheader("📋 Inferred System Behavior")
+
+        _inf = inferred_report
+        _conf      = _inf.get("confidence", "medium")
+        _conf_rsn  = _inf.get("confidence_reasoning", "")
+        _inf_basis = _inf.get("inference_basis", [])
+        _inf_count = _inf.get("inference_count", 0)
+        _inf_text  = _inf.get("inferred_text", "")
+
+        # Confidence badge
+        _conf_styles = {
+            "high":   ("#1b5e20", "#e8f5e9", "🟢", "High Confidence"),
+            "medium": ("#b8520a", "#fff3e0", "🟡", "Medium Confidence"),
+            "low":    ("#8B0000", "#ffe4e1", "🔴", "Low Confidence"),
+        }
+        _cc, _cbg, _cicon, _clabel = _conf_styles.get(_conf, ("#555", "#f5f5f5", "⚪", "Unknown"))
+
+        _inf_col1, _inf_col2 = st.columns([3, 1])
+        with _inf_col1:
+            st.markdown(
+                f"<div style='background:#e8f4fd;border-left:5px solid #1565c0;"
+                f"border-radius:6px;padding:10px 16px;margin-bottom:8px'>"
+                f"<div style='font-size:0.72rem;font-weight:600;color:#1565c0;letter-spacing:0.05em'>"
+                f"INFERRED SYSTEM REPORT — SINGLE-SOURCE MODE</div>"
+                f"<div style='font-size:0.88rem;color:#333;margin-top:4px'>"
+                f"Generated from narrative using traffic logic only. "
+                f"No sensor values assumed. All statements tagged <strong>[Inferred]</strong>. "
+                f"Actual system logs may differ from these inferences.</div></div>",
+                unsafe_allow_html=True,
+            )
+        with _inf_col2:
+            st.markdown(
+                f"<div style='background:{_cbg};border:2px solid {_cc};"
+                f"border-radius:8px;padding:10px;text-align:center;margin-bottom:8px'>"
+                f"<div style='font-size:1.5rem'>{_cicon}</div>"
+                f"<div style='font-size:0.75rem;font-weight:700;color:{_cc}'>{_clabel}</div>"
+                f"<div style='font-size:0.68rem;color:{_cc}'>{_inf_count} statements</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+        if _conf_rsn:
+            st.markdown(
+                f"<div style='background:#fafafa;border:1px solid #e0e0e0;"
+                f"border-radius:4px;padding:8px 12px;font-size:0.82rem;color:#555;margin-bottom:10px'>"
+                f"🧠 <strong>Confidence Reasoning:</strong> {_conf_rsn}</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Render inferred text with [Inferred] tags highlighted
+        st.markdown("**Inferred Vehicle System Behavior:**")
+        _inf_html_parts: list[str] = []
+        for _line in _inf_text.splitlines():
+            _stripped = _line.strip()
+            if not _stripped:
+                continue
+            if _stripped.startswith("[Inferred]"):
+                _body = _stripped[len("[Inferred]"):].strip()
+                _inf_html_parts.append(
+                    f"<div style='display:flex;gap:8px;align-items:flex-start;"
+                    f"margin-bottom:6px;padding:6px 10px;background:#f0f7ff;"
+                    f"border-left:3px solid #1565c0;border-radius:0 4px 4px 0'>"
+                    f"<span style='background:#1565c0;color:white;font-size:0.65rem;"
+                    f"font-weight:700;padding:2px 6px;border-radius:3px;white-space:nowrap;"
+                    f"margin-top:2px'>INFERRED</span>"
+                    f"<span style='font-size:0.85rem;color:#333'>{_body}</span></div>"
+                )
+            else:
+                _inf_html_parts.append(
+                    f"<div style='font-size:0.84rem;color:#666;padding:4px 10px'>{_stripped}</div>"
+                )
+        if _inf_html_parts:
+            st.markdown(
+                "<div style='border:1px solid #e0e0e0;border-radius:6px;padding:10px 8px;background:white'>"
+                + "\n".join(_inf_html_parts)
+                + "</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Inference basis expander
+        if _inf_basis:
+            with st.expander("📐 Traffic Logic Rules Used for Inference"):
+                st.markdown(
+                    "These traffic law and AV safety principles formed the basis of the inferred system report:"
+                )
+                for _b in _inf_basis:
+                    st.markdown(f"- {_b}")
+
+        # Disclaimer
+        st.markdown(
+            "<div style='background:#fff9c4;border-left:4px solid #f9a825;"
+            "border-radius:4px;padding:8px 12px;font-size:0.8rem;color:#5c4000;margin-top:8px'>"
+            "⚠️ <strong>Investigator Notice:</strong> This vehicle system report was <strong>inferred</strong> "
+            "from narrative sources using traffic logic only. It does not represent actual system telemetry, "
+            "sensor logs, or engineering data. All inferred statements should be treated as hypotheses "
+            "pending verification against actual system records."
+            "</div>",
+            unsafe_allow_html=True,
+        )
 
     # ── SOURCE COMPARISON ────────────────────────────────────────────────────
     st.divider()
