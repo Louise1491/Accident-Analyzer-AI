@@ -44,8 +44,101 @@ LIABILITY_PARTIES = {
 PARTY_COLORS = {"av": "🔴", "human": "🟠", "shared": "🟡", "unclear": "⚪"}
 
 ROOT_CAUSE_LABELS = {
-    "perception": "Perception", "planning": "Planning",
-    "human": "Human", "environment": "Environment",
+    "perception":          "Perception",
+    "planning":            "Planning",
+    "planning/prediction": "Planning / Prediction",
+    "human":               "Human",
+    "environment":         "Environment",
+    "control":             "Control / Actuation",
+}
+
+LAYER_ORDER = ["perception", "prediction", "planning", "control", "environment", "human_behavior"]
+
+LAYER_DISPLAY = {
+    "perception":     ("👁️",  "Perception"),
+    "prediction":     ("🔮",  "Prediction"),
+    "planning":       ("🧠",  "Planning"),
+    "control":        ("🔧",  "Control / Actuation"),
+    "environment":    ("🌧️", "Environment"),
+    "human_behavior": ("🧑",  "Human Behavior"),
+}
+
+STATUS_DISPLAY = {
+    "success":         ("✅", "Success",          "#1a7a1a", "#e8f5e9"),
+    "partial_failure": ("⚠️", "Partial Failure",  "#b35c00", "#fff3e0"),
+    "failure":         ("❌", "Failure",           "#c62828", "#ffebee"),
+    "unknown":         ("❓", "Unknown",            "#555",    "#f5f5f5"),
+}
+
+LAYER_SIGNAL_MAP: dict[str, dict[str, list[str]]] = {
+    "perception": {
+        "failure": [
+            "failed to detect", "did not detect", "sensor failure", "missed", "blind spot",
+            "lidar failed", "radar failed", "camera failed", "not detected", "undetected",
+            "detection failure",
+        ],
+        "success": [
+            "detected", "sensor detected", "lidar detected", "camera detected",
+            "radar detected", "identified", "flagged", "saw the",
+        ],
+    },
+    "prediction": {
+        "failure": [
+            "misjudged", "incorrect trajectory", "wrong trajectory", "speed estimation",
+            "failed to predict", "incorrectly predicted", "underestimated speed",
+            "overestimated", "unexpected movement", "trajectory error", "prediction error",
+            "did not anticipate", "failed to anticipate", "miscalculated",
+        ],
+        "success": [
+            "correctly predicted", "trajectory assessed", "speed correctly estimated",
+            "accurate prediction",
+        ],
+    },
+    "planning": {
+        "failure": [
+            "did not yield", "failed to yield", "unsafe maneuver", "planning failure",
+            "failed to stop", "failed to brake", "no response", "failed to respond",
+            "wrong decision", "chose to continue", "did not slow", "did not brake",
+            "insufficient deceleration", "selected wrong", "incorrect path",
+        ],
+        "success": [
+            "yielded", "correct path", "safe maneuver", "correctly planned", "evasive action",
+        ],
+    },
+    "control": {
+        "failure": [
+            "control failure", "actuator failure", "brake failure",
+            "steering failed", "mechanical failure",
+        ],
+        "partial_failure": [
+            "insufficient braking", "delayed", "latency", "too late",
+            "braked but", "attempted to brake", "response time", "delayed response",
+            "partial brake",
+        ],
+        "success": [
+            "braked in time", "successfully stopped", "correct actuation", "fully braked",
+        ],
+    },
+    "environment": {
+        "failure": [
+            "fog", "heavy rain", "wet road", "low visibility", "glare", "ice", "snow",
+            "poor lighting", "road debris", "occlusion", "blinding sun", "dark",
+        ],
+        "partial_failure": [
+            "night", "rain", "overcast", "dusk", "dawn",
+        ],
+    },
+    "human_behavior": {
+        "failure": [
+            "driver error", "human error", "driver failed", "driver caused",
+            "pedestrian ran", "cyclist swerved", "ran red light", "driving under",
+        ],
+        "partial_failure": [
+            "pedestrian", "cyclist", "jaywalking", "darted", "sudden movement",
+            "unpredictable", "ran red", "wrong lane", "speeding", "intoxicated",
+            "unexpected", "driver",
+        ],
+    },
 }
 
 
@@ -132,34 +225,70 @@ def merge_results(r1: dict, r2: dict, conflict_score: int) -> dict:
     return merged
 
 
-def compute_liability(final: dict, police_text: str, vehicle_text: str, conflict_score: int) -> dict:
+def compute_liability(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+    conflict_score: int,
+    stack_layers: dict | None = None,
+) -> dict:
     root_cause = final.get("root_cause", "").lower()
     combined = (police_text + " " + vehicle_text).lower()
     party = "unclear"
     rules_fired = []
     reasoning_parts = []
 
-    av_failed_detect = root_cause == "perception" or any(k in combined for k in [
-        "failed to detect", "did not detect", "sensor failure", "missed",
-        "lidar failed", "radar failed", "camera failed", "blind spot"
-    ])
-    av_detected_no_response = root_cause == "planning" or any(k in combined for k in [
-        "detected but", "saw but", "identified but", "failed to brake",
-        "failed to stop", "insufficient braking", "delayed response",
-        "response time", "latency", "planning failure"
-    ])
-    human_caused = root_cause == "human" or any(k in combined for k in [
-        "driver error", "human error", "driver failed", "ran red light",
-        "wrong lane", "intoxicated", "distracted driver", "speeding",
-        "jaywalking", "darted", "sudden movement", "unpredictable"
-    ])
-    av_failed_mitigate = any(k in combined for k in [
+    # ── Derive rich signals from stack layer analysis when available ──────────
+    if stack_layers:
+        _sl = stack_layers
+        perception_failed  = _sl["perception"]["status"]     == "failure"
+        prediction_failed  = _sl["prediction"]["status"]     == "failure"
+        planning_failed    = _sl["planning"]["status"]       in ("failure", "partial_failure")
+        control_partial    = _sl["control"]["status"]        == "partial_failure"
+        human_contributed  = _sl["human_behavior"]["status"] in ("failure", "partial_failure")
+        human_primary      = _sl["human_behavior"]["status"] == "failure"
+        env_dominant       = _sl["environment"]["status"]    in ("failure", "partial_failure") and not any(
+            _sl[l]["status"] in ("failure", "partial_failure")
+            for l in ["perception", "prediction", "planning", "control"]
+        )
+        av_stack_failed = any(
+            _sl[l]["status"] in ("failure", "partial_failure")
+            for l in ["perception", "prediction", "planning", "control"]
+        )
+    else:
+        # Fallback: keyword-based detection when no stack analysis available
+        perception_failed  = root_cause == "perception" or any(k in combined for k in [
+            "failed to detect", "did not detect", "sensor failure", "missed",
+            "lidar failed", "radar failed", "camera failed", "blind spot",
+        ])
+        prediction_failed  = any(k in combined for k in [
+            "misjudged", "trajectory error", "failed to predict", "prediction error",
+        ])
+        planning_failed    = root_cause in ("planning", "planning/prediction") or any(k in combined for k in [
+            "detected but", "saw but", "failed to brake", "failed to stop",
+            "insufficient braking", "latency", "planning failure",
+        ])
+        control_partial    = any(k in combined for k in [
+            "insufficient braking", "delayed", "latency", "attempted to brake",
+        ])
+        human_contributed  = root_cause == "human" or any(k in combined for k in [
+            "driver error", "human error", "ran red light", "wrong lane",
+            "intoxicated", "speeding", "jaywalking", "darted", "unpredictable",
+        ])
+        human_primary      = human_contributed and root_cause == "human"
+        env_dominant       = root_cause == "environment"
+        av_stack_failed    = perception_failed or prediction_failed or planning_failed
+
+    av_failed_detect      = perception_failed
+    av_detected_no_response = planning_failed or prediction_failed
+    human_caused          = human_contributed
+    av_failed_mitigate    = av_stack_failed or any(k in combined for k in [
         "failed to mitigate", "could have avoided", "av failed", "system failed",
-        "emergency brake", "emergency braking", "did not respond", "no response"
+        "emergency braking", "did not respond", "no response",
     ])
-    human_unpredictable = any(k in combined for k in [
+    human_unpredictable   = any(k in combined for k in [
         "unpredictable", "darted", "sudden", "unexpected", "erratic",
-        "jaywalking", "wrong way", "without warning"
+        "jaywalking", "wrong way", "without warning",
     ])
 
     if human_caused and av_failed_mitigate:
@@ -197,6 +326,37 @@ def compute_liability(final: dict, police_text: str, vehicle_text: str, conflict
             "Signals from both sources suggest contributing factors on both the human and "
             "autonomous system sides, warranting a shared liability determination."
         )
+
+    # ── Stack-layer-specific rules (higher precision when layer data available) ─
+    if stack_layers:
+        if prediction_failed and not human_caused and party not in ("av", "shared"):
+            party = "av"
+            rules_fired.append("AV prediction layer failed (misjudged trajectory/speed/intent)")
+            reasoning_parts.append(
+                "The AV prediction module misjudged the trajectory, speed, or intent of an "
+                "obstacle — a failure intrinsic to the autonomous stack."
+            )
+        if prediction_failed and planning_failed and party != "shared":
+            if not human_caused:
+                party = "av"
+                rules_fired.append("Compounded AV failure: prediction error propagated to unsafe planning decision")
+                reasoning_parts.append(
+                    "A prediction error caused the planning module to commit to an unsafe maneuver, "
+                    "representing a cascading failure within the AV stack."
+                )
+            else:
+                party = "shared"
+                rules_fired.append("Human behavior contributed; AV prediction+planning also failed")
+                reasoning_parts.append(
+                    "While human behavior was a contributing factor, the AV prediction and "
+                    "planning layers independently failed to select a safe response."
+                )
+        if env_dominant and party == "unclear":
+            reasoning_parts.append(
+                "Environmental conditions appear to be the dominant factor with no clear AV "
+                "or human fault signal — determination remains unclear pending further investigation."
+            )
+
     if party == "unclear" and not rules_fired:
         reasoning_parts.append(
             "Insufficient evidence in the available reports to conclusively attribute "
@@ -359,6 +519,94 @@ def validate_and_correct(final: dict, liability: dict, police_text: str, vehicle
         "resolution_notes":   resolution_notes,
         "corrected_final":    cf,
         "corrected_liability": cl,
+    }
+
+
+def analyze_av_stack_layers(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+) -> dict:
+    """
+    Evaluate each AV stack layer from keyword evidence in the source reports.
+    Returns:
+      {
+        layer_name: {
+          status:   "success"|"partial_failure"|"failure"|"unknown",
+          reasons:  [str, ...],     # matched signal phrases
+          evidence: [{source, quote}, ...],
+        },
+        ...
+        "derived_root_cause": str,  # root cause derived from failed layers
+        "failed_layers":      [str],
+        "partial_layers":     [str],
+      }
+    """
+    combined = (police_text + " " + vehicle_text).lower()
+
+    layers: dict[str, dict] = {}
+
+    for layer in LAYER_ORDER:
+        signals = LAYER_SIGNAL_MAP.get(layer, {})
+        status  = "unknown"
+        reasons: list[str] = []
+
+        # Priority order: failure > partial_failure > success
+        for sev in ("failure", "partial_failure", "success"):
+            kws = signals.get(sev, [])
+            matched = [kw for kw in kws if kw in combined]
+            if matched:
+                status  = sev
+                reasons = matched
+                break
+
+        evidence: list[dict] = []
+        if reasons:
+            evidence = _evidence_for_step(police_text, vehicle_text, reasons, max_each=1)
+
+        layers[layer] = {"status": status, "reasons": reasons, "evidence": evidence}
+
+    # ── Derive root cause from failed/partial layers ───────────────────────
+    failed  = [l for l in LAYER_ORDER[:4] if layers[l]["status"] == "failure"]
+    partial = [l for l in LAYER_ORDER[:4] if layers[l]["status"] == "partial_failure"]
+
+    perception_failed  = layers["perception"]["status"] == "failure"
+    prediction_failed  = layers["prediction"]["status"] == "failure"
+    planning_failed    = layers["planning"]["status"] in ("failure", "partial_failure")
+    control_partial    = layers["control"]["status"] == "partial_failure"
+    control_failed     = layers["control"]["status"] == "failure"
+    env_failed         = layers["environment"]["status"] in ("failure", "partial_failure")
+    human_contributed  = layers["human_behavior"]["status"] in ("failure", "partial_failure")
+
+    if perception_failed:
+        derived_rc = "perception"
+    elif prediction_failed and planning_failed:
+        derived_rc = "planning/prediction"
+    elif prediction_failed:
+        derived_rc = "planning/prediction"
+    elif planning_failed:
+        derived_rc = "planning"
+    elif control_failed:
+        derived_rc = "control"
+    elif human_contributed and not any(
+        layers[l]["status"] in ("failure", "partial_failure")
+        for l in ["perception", "prediction", "planning", "control"]
+    ):
+        derived_rc = "human"
+    elif env_failed and not any(
+        layers[l]["status"] in ("failure", "partial_failure")
+        for l in ["perception", "prediction", "planning", "control"]
+    ):
+        derived_rc = "environment"
+    else:
+        # Fall back to AI-derived root cause
+        derived_rc = final.get("root_cause", "unknown")
+
+    return {
+        **layers,
+        "derived_root_cause": derived_rc,
+        "failed_layers":       [l for l in LAYER_ORDER if layers[l]["status"] == "failure"],
+        "partial_layers":      [l for l in LAYER_ORDER if layers[l]["status"] == "partial_failure"],
     }
 
 
@@ -591,12 +839,14 @@ def build_decision_trace(
     conflict_score: int,
     all_policy_rules: list,
     validation: dict | None = None,
+    stack_layers: dict | None = None,
 ) -> list[dict]:
     """
     Build a step-by-step reasoning chain from observed facts → liability conclusion.
-    Each step now carries an `evidence` list of {source, quote} dicts drawn
-    directly from the police and vehicle-system reports.
-    Returns a list of {step, label, detail, icon, evidence} dicts.
+    Each step carries an `evidence` list of {source, quote} dicts drawn directly
+    from the police and vehicle-system reports, and a `layer_status` field when
+    AV stack layer analysis is available.
+    Returns a list of {step, label, detail, icon, evidence, layer_status?} dicts.
     """
     combined  = (police_text + " " + vehicle_text).lower()
     party      = liability.get("party", "unclear")
@@ -656,79 +906,174 @@ def build_decision_trace(
         "evidence": _evidence_for_step(police_text, vehicle_text, alert_ev_kws),
     })
 
-    # ── Step 4 — Sensor / Perception Status ─────────────────────────────────
+    # ── Step 4 — Perception Layer ────────────────────────────────────────────
     perception_fail_kws = ["failed to detect", "did not detect", "sensor failure", "missed",
-                           "blind spot", "lidar failed", "radar failed", "camera failed"]
+                           "blind spot", "lidar failed", "radar failed", "camera failed",
+                           "not detected", "undetected"]
     perception_ok_kws   = ["detected", "lidar detected", "radar detected", "camera detected",
                            "sensor detected", "identified", "saw the", "flagged"]
-    perception_fail = any(k in combined for k in perception_fail_kws)
-    perception_ok   = any(k in combined for k in perception_ok_kws)
-    if perception_fail:
-        perc_detail = "Sensor/perception layer **failed to detect** the hazard, indicating a fundamental input failure."
-        perc_ev_kws = perception_fail_kws
-    elif perception_ok:
-        perc_detail = "Sensors **successfully detected** the hazard before impact — perception layer functioned."
-        perc_ev_kws = perception_ok_kws
+    if stack_layers:
+        perc_status = stack_layers["perception"]["status"]
+        perc_ev     = stack_layers["perception"]["evidence"]
     else:
-        perc_detail = "Perception layer status inconclusive from available evidence."
-        perc_ev_kws = perception_fail_kws + perception_ok_kws
+        if any(k in combined for k in perception_fail_kws):
+            perc_status = "failure"
+        elif any(k in combined for k in perception_ok_kws):
+            perc_status = "success"
+        else:
+            perc_status = "unknown"
+        perc_ev = _evidence_for_step(police_text, vehicle_text,
+                                     perception_fail_kws if perc_status != "success" else perception_ok_kws)
+
+    _perc_details = {
+        "failure":         "Sensor/perception layer **failed to detect** the hazard — a fundamental input failure in the AV stack.",
+        "partial_failure": "Perception layer showed **degraded performance** — partial or late detection of the hazard.",
+        "success":         "Sensors **successfully detected** the hazard before impact — perception layer functioned correctly.",
+        "unknown":         "Perception layer status is **inconclusive** from available evidence.",
+    }
     trace.append({
         "step": 4, "icon": "👁️",
         "label": "Perception Layer",
-        "detail": perc_detail,
-        "evidence": _evidence_for_step(police_text, vehicle_text, perc_ev_kws),
+        "detail": _perc_details.get(perc_status, f"Perception status: {perc_status}"),
+        "evidence": perc_ev,
+        "layer_status": {"layer": "perception", "status": perc_status},
     })
 
-    # ── Step 5 — Planning & Control Response ────────────────────────────────
+    # ── Step 4b — Prediction Layer (new) ────────────────────────────────────
+    pred_fail_kws = ["misjudged", "incorrect trajectory", "failed to predict", "prediction error",
+                     "unexpected movement", "did not anticipate", "miscalculated", "speed estimation"]
+    pred_ok_kws   = ["correctly predicted", "trajectory assessed", "accurate prediction"]
+    if stack_layers:
+        pred_status = stack_layers["prediction"]["status"]
+        pred_ev     = stack_layers["prediction"]["evidence"]
+    else:
+        if any(k in combined for k in pred_fail_kws):
+            pred_status = "failure"
+        elif any(k in combined for k in pred_ok_kws):
+            pred_status = "success"
+        else:
+            pred_status = "unknown"
+        pred_ev = _evidence_for_step(police_text, vehicle_text,
+                                     pred_fail_kws if pred_status != "success" else pred_ok_kws)
+
+    _pred_details = {
+        "failure":         "Prediction layer **failed** — the AV misjudged the trajectory, speed, or intent of an obstacle.",
+        "partial_failure": "Prediction layer showed **partial error** — trajectory or speed estimation was inaccurate.",
+        "success":         "Prediction layer **succeeded** — trajectory and intent were correctly assessed.",
+        "unknown":         "Prediction layer status is **inconclusive** — no clear evidence of success or failure.",
+    }
+    trace.append({
+        "step": 5, "icon": "🔮",
+        "label": "Prediction Layer",
+        "detail": _pred_details.get(pred_status, f"Prediction status: {pred_status}"),
+        "evidence": pred_ev,
+        "layer_status": {"layer": "prediction", "status": pred_status},
+    })
+
+    # ── Step 5b — Planning & Control Response ───────────────────────────────
     resp_fail_kws = ["failed to brake", "did not brake", "failed to stop", "no response",
                      "failed to respond", "latency", "delayed", "insufficient braking",
-                     "planning failure", "did not respond"]
+                     "planning failure", "did not respond", "did not yield", "failed to yield"]
     resp_ok_kws   = ["braked", "brake applied", "emergency brake activated",
-                     "decelerated", "responded", "evasive action"]
-    response_fail = any(k in combined for k in resp_fail_kws)
-    response_ok   = any(k in combined for k in resp_ok_kws)
-    if response_fail:
-        resp_detail = "Planning/control layer **failed to execute** an adequate response despite available time or data."
-        resp_ev_kws = resp_fail_kws
-    elif response_ok:
-        resp_detail = "System attempted a response (e.g. braking), but execution was **insufficient to prevent impact**."
-        resp_ev_kws = resp_ok_kws
+                     "decelerated", "responded", "evasive action", "yielded"]
+    ctrl_partial_kws = ["insufficient braking", "delayed", "latency", "too late", "attempted to brake"]
+
+    if stack_layers:
+        plan_status = stack_layers["planning"]["status"]
+        ctrl_status = stack_layers["control"]["status"]
+        plan_ev = stack_layers["planning"]["evidence"]
+        ctrl_ev = stack_layers["control"]["evidence"]
     else:
-        resp_detail = "Planning/control layer response could not be confirmed from available evidence."
-        resp_ev_kws = resp_fail_kws + resp_ok_kws
+        if any(k in combined for k in resp_fail_kws):
+            plan_status = "failure"
+        elif any(k in combined for k in resp_ok_kws):
+            plan_status = "success"
+        else:
+            plan_status = "unknown"
+        if any(k in combined for k in ctrl_partial_kws):
+            ctrl_status = "partial_failure"
+        elif any(k in combined for k in ["control failure", "brake failure", "actuator failure"]):
+            ctrl_status = "failure"
+        elif any(k in combined for k in resp_ok_kws):
+            ctrl_status = "success"
+        else:
+            ctrl_status = "unknown"
+        plan_ev = _evidence_for_step(police_text, vehicle_text,
+                                     resp_fail_kws if plan_status != "success" else resp_ok_kws)
+        ctrl_ev = _evidence_for_step(police_text, vehicle_text, ctrl_partial_kws)
+
+    _plan_details = {
+        "failure":         "Planning module **failed to select a safe maneuver** — committed to an incorrect path or failed to yield.",
+        "partial_failure": "Planning module showed **degraded decision quality** — response was inadequate given available inputs.",
+        "success":         "Planning module **selected a correct response** — maneuver choice was appropriate.",
+        "unknown":         "Planning layer status is **inconclusive** from available evidence.",
+    }
+    _ctrl_details = {
+        "failure":         "Control/actuation layer **failed to execute** the commanded response — physical actuation deficiency.",
+        "partial_failure": "Control layer executed a **partial response** — braking or steering was too late or insufficient.",
+        "success":         "Control layer **executed correctly** — commanded action was fully realized.",
+        "unknown":         "Control layer status is **inconclusive** from available evidence.",
+    }
     trace.append({
-        "step": 5, "icon": "🧠",
-        "label": "Planning & Control Response",
-        "detail": resp_detail,
-        "evidence": _evidence_for_step(police_text, vehicle_text, resp_ev_kws),
+        "step": 6, "icon": "🧠",
+        "label": "Planning Layer",
+        "detail": _plan_details.get(plan_status, f"Planning status: {plan_status}"),
+        "evidence": plan_ev,
+        "layer_status": {"layer": "planning", "status": plan_status},
+    })
+    trace.append({
+        "step": 7, "icon": "🔧",
+        "label": "Control / Actuation Layer",
+        "detail": _ctrl_details.get(ctrl_status, f"Control status: {ctrl_status}"),
+        "evidence": ctrl_ev,
+        "layer_status": {"layer": "control", "status": ctrl_status},
     })
 
-    # ── Step 6 — Root Cause Determination ───────────────────────────────────
-    rc_kw_map = {
-        "perception":  ["sensor", "lidar", "radar", "camera", "detect", "missed", "blind spot",
-                        "failed to detect", "perception"],
-        "planning":    ["planning", "response", "brake", "decelerate", "decision", "latency",
-                        "insufficient", "failed to stop", "failed to respond"],
-        "human":       ["driver", "pedestrian", "cyclist", "jaywalking", "ran red", "speeding",
-                        "intoxicated", "darted", "sudden", "wrong lane", "human"],
-        "environment": ["rain", "fog", "wet", "visibility", "glare", "ice", "snow",
-                        "dark", "night", "lighting", "road debris"],
-    }
-    rc_detail = {
-        "perception":   "Root cause attributed to **perception failure** — system did not adequately sense the environment.",
-        "planning":     "Root cause attributed to **planning failure** — system sensed the hazard but chose an inadequate action.",
-        "human":        "Root cause attributed to **human behaviour** — driver or third-party actions directly caused or contributed to the incident.",
-        "environment":  "Root cause attributed to **environmental factors** — conditions (road, weather, visibility) contributed beyond system design limits.",
-    }.get(root_cause, f"Root cause classified as **{root_cause}**.")
-    rc_ev_kws = rc_kw_map.get(root_cause, [root_cause])
+    # ── Step 6c — Root Cause Determination (now stack-derived) ───────────────
+    if stack_layers:
+        rc_derived = stack_layers.get("derived_root_cause", root_cause)
+        failed_l   = stack_layers.get("failed_layers", [])
+        partial_l  = stack_layers.get("partial_layers", [])
+        layer_names = {
+            "perception": "Perception", "prediction": "Prediction",
+            "planning": "Planning", "control": "Control/Actuation",
+            "environment": "Environment", "human_behavior": "Human Behavior",
+        }
+        if failed_l or partial_l:
+            failure_str = ", ".join(layer_names.get(l, l) for l in (failed_l + partial_l))
+            rc_detail_txt = (
+                f"Root cause derived from failed/degraded layers: **{failure_str}**. "
+                f"Stack-derived root cause: **{ROOT_CAUSE_LABELS.get(rc_derived, rc_derived)}**."
+            )
+        else:
+            rc_detail_txt = f"No explicit AV layer failures detected. Root cause classified as **{ROOT_CAUSE_LABELS.get(rc_derived, rc_derived)}** from AI analysis."
+        rc_ev_kws = [l.replace("_", " ") for l in (failed_l + partial_l)] or [root_cause]
+    else:
+        rc_derived = root_cause
+        rc_kw_map = {
+            "perception":          ["sensor", "lidar", "radar", "camera", "detect", "missed"],
+            "planning":            ["planning", "brake", "decelerate", "decision", "latency"],
+            "planning/prediction": ["trajectory", "predicted", "misjudged", "planning"],
+            "human":               ["driver", "pedestrian", "cyclist", "jaywalking"],
+            "environment":         ["rain", "fog", "visibility", "glare", "ice", "snow"],
+        }
+        rc_detail_txt = {
+            "perception":          "Root cause: **perception failure** — system did not adequately sense the environment.",
+            "planning":            "Root cause: **planning failure** — system sensed the hazard but chose an inadequate action.",
+            "planning/prediction": "Root cause: **planning/prediction failure** — AV misjudged the situation and committed to an unsafe maneuver.",
+            "human":               "Root cause: **human behaviour** — driver or third-party actions directly caused the incident.",
+            "environment":         "Root cause: **environmental factors** — conditions contributed beyond system design limits.",
+        }.get(root_cause, f"Root cause classified as **{root_cause}**.")
+        rc_ev_kws = rc_kw_map.get(root_cause, [root_cause])
+
     trace.append({
-        "step": 6, "icon": "🔍",
+        "step": 8, "icon": "🔍",
         "label": "Root Cause Determination",
-        "detail": rc_detail,
+        "detail": rc_detail_txt,
         "evidence": _evidence_for_step(police_text, vehicle_text, rc_ev_kws),
     })
 
-    # ── Step 7 — Risk Level Assessment ──────────────────────────────────────
+    # ── Step 9 — Risk Level Assessment ──────────────────────────────────────
     risk_kws = {
         "high":   ["fatal", "killed", "serious injury", "pedestrian", "severe", "critical",
                    "hospitalized", "life-threatening"],
@@ -741,14 +1086,13 @@ def build_decision_trace(
         "low":    "Risk assessed as **LOW** — limited harm observed; standard investigative procedures apply.",
     }.get(risk_level, f"Risk level: **{risk_level}**.")
     trace.append({
-        "step": 7, "icon": "⚠️",
+        "step": 9, "icon": "⚠️",
         "label": "Risk Level Assessment",
         "detail": risk_detail,
         "evidence": _evidence_for_step(police_text, vehicle_text, risk_kws),
     })
 
-    # ── Step 8 — Policy Rule Overrides ───────────────────────────────────────
-    # Evidence: search for the trigger keywords of any fired rules
+    # ── Step 10 — Policy Rule Overrides ──────────────────────────────────────
     policy_ev_kws = ["pedestrian", "drag", "run over", "secondary impact", "hazard detected",
                      "no response", "speed", "alcohol"]
     if all_policy_rules:
@@ -758,47 +1102,45 @@ def build_decision_trace(
         policy_detail = "No policy overrides were triggered — raw AI output accepted as-is."
         policy_ev_kws = []
     trace.append({
-        "step": 8, "icon": "📏",
+        "step": 10, "icon": "📏",
         "label": "Policy Rule Overrides",
         "detail": policy_detail,
         "evidence": _evidence_for_step(police_text, vehicle_text, policy_ev_kws) if policy_ev_kws else [],
     })
 
-    # ── Step 9 — Source Conflict Assessment ─────────────────────────────────
+    # ── Step 11 — Source Conflict Assessment ─────────────────────────────────
     conflict_detail = {
         0: "Sources **fully agree** — no conflict detected. High confidence in merged output.",
         1: "Sources show **minor discrepancies** — confidence reduced by 10%. Human review recommended.",
         2: "Sources show **major conflict** — confidence significantly reduced. Automated decision withheld.",
     }.get(conflict_score, "")
-    # Evidence: for conflict, surface quotes from each source about the key contested fields
     conflict_ev_kws = ["speed", "fault", "braked", "warning", "detected", "impact", "cause"]
     trace.append({
-        "step": 9, "icon": "⚖️",
+        "step": 11, "icon": "⚖️",
         "label": "Source Conflict Assessment",
         "detail": conflict_detail,
         "evidence": _evidence_for_step(police_text, vehicle_text, conflict_ev_kws) if conflict_score > 0 else [],
     })
 
-    # ── Step 10 — Liability Rules Matched ────────────────────────────────────
+    # ── Step 12 — Liability Rules Matched ────────────────────────────────────
     rules_fired = liability.get("rules_fired", [])
-    # Derive evidence keywords from the rule names themselves
     rule_ev_kws: list[str] = []
     for r in rules_fired:
         rule_ev_kws += r.lower().split()
-    rule_ev_kws = [w for w in rule_ev_kws if len(w) > 4]   # filter short stop-words
+    rule_ev_kws = [w for w in rule_ev_kws if len(w) > 4]
     if rules_fired:
         fired_str = "; ".join(rules_fired)
         rule_detail = f"Triggered: {fired_str}"
     else:
         rule_detail = "No specific liability rules matched — defaulting to unclear."
     trace.append({
-        "step": 10, "icon": "📐",
+        "step": 12, "icon": "📐",
         "label": "Liability Rules Matched",
         "detail": rule_detail,
         "evidence": _evidence_for_step(police_text, vehicle_text, rule_ev_kws) if rule_ev_kws else [],
     })
 
-    # ── Step 11 — Consistency Validation ────────────────────────────────────
+    # ── Step 13 — Consistency Validation ─────────────────────────────────────
     if validation:
         if validation["is_consistent"]:
             val_icon   = "✅"
@@ -815,24 +1157,23 @@ def build_decision_trace(
                 f"Confidence adjusted accordingly."
             )
             val_icon = "⚠️" if validation["severity"] == "adjusted" else "🔴"
-            # Surface evidence related to the contradiction topics
             val_ev_kws = ["confidence", "liability", "root cause", "risk", "perception",
                           "planning", "human", "unclear"]
         trace.append({
-            "step": 11, "icon": val_icon,
+            "step": 13, "icon": val_icon,
             "label": "Consistency Validation",
             "detail": val_detail,
             "evidence": _evidence_for_step(police_text, vehicle_text, val_ev_kws),
         })
     else:
         trace.append({
-            "step": 11, "icon": "✅",
+            "step": 13, "icon": "✅",
             "label": "Consistency Validation",
             "detail": "Consistency check not performed.",
             "evidence": [],
         })
 
-    # ── Step 12 — Liability Conclusion ───────────────────────────────────────
+    # ── Step 14 — Liability Conclusion ────────────────────────────────────────
     party_labels = {
         "av":     "Autonomous System",
         "human":  "Human Driver",
@@ -846,7 +1187,7 @@ def build_decision_trace(
         "unclear": ["unclear", "undetermined", "conflicting", "insufficient", "could not"],
     }.get(party, ["liability", "fault", "cause"])
     trace.append({
-        "step": 12, "icon": "🎯",
+        "step": 14, "icon": "🎯",
         "label": "Liability Conclusion",
         "detail": (
             f"**{party_labels.get(party, party)}** attributed with **{conf_pct}% confidence**. "
@@ -860,143 +1201,222 @@ def build_decision_trace(
     return trace
 
 
-def build_causal_chain(final: dict, police_text: str, vehicle_text: str) -> list[dict]:
+def build_causal_chain(
+    final: dict,
+    police_text: str,
+    vehicle_text: str,
+    stack_layers: dict | None = None,
+) -> list[dict]:
     """
-    Build a sequence-of-failure causal chain based on root cause and text signals.
-    Returns list of {stage, label, description, active, terminal} dicts.
+    Build a failure-sequence causal chain. When stack_layers is available the chain
+    reflects explicit layer statuses; otherwise falls back to keyword signals.
+    Returns list of {stage, description, active, terminal, icon, layer?} dicts.
     """
     combined   = (police_text + " " + vehicle_text).lower()
     root_cause = final.get("root_cause", "unknown")
     risk_level = final.get("risk_level", "low")
 
-    perception_ok = any(k in combined for k in [
-        "detected", "lidar detected", "radar", "camera detected", "identified", "flagged", "sensor detected"
-    ])
-    perception_fail = any(k in combined for k in [
-        "failed to detect", "did not detect", "missed", "sensor failure", "blind spot", "lidar failed"
-    ])
-    response_fail = any(k in combined for k in [
-        "failed to brake", "did not brake", "failed to stop", "no response", "latency",
-        "insufficient braking", "delayed", "planning failure"
-    ])
-    human_action = any(k in combined for k in [
-        "driver", "pedestrian", "cyclist", "jaywalking", "ran red", "speeding",
-        "intoxicated", "darted", "sudden", "wrong lane"
-    ])
-    env_factor = any(k in combined for k in [
-        "wet road", "rain", "fog", "low visibility", "glare", "sun", "ice", "snow",
-        "poor lighting", "night", "dark", "road debris"
-    ])
+    # ── Resolve layer statuses from analysis or fall back to keyword detection ──
+    def _layer_status(layer: str, fail_kws: list[str], ok_kws: list[str]) -> str:
+        if stack_layers and layer in stack_layers:
+            return stack_layers[layer]["status"]
+        if any(k in combined for k in fail_kws):
+            return "failure"
+        if any(k in combined for k in ok_kws):
+            return "success"
+        return "unknown"
+
+    env_status   = _layer_status("environment",
+        ["fog", "rain", "wet road", "low visibility", "glare", "ice", "snow",
+         "poor lighting", "dark", "road debris", "occlusion"],
+        ["clear", "dry road", "good visibility"],
+    )
+    human_status = _layer_status("human_behavior",
+        ["driver error", "human error", "jaywalking", "darted", "ran red", "speeding",
+         "intoxicated", "wrong lane", "unexpected"],
+        [],
+    )
+    perc_status  = _layer_status("perception",
+        ["failed to detect", "did not detect", "sensor failure", "missed",
+         "blind spot", "lidar failed", "radar failed"],
+        ["detected", "sensor detected", "identified", "flagged"],
+    )
+    pred_status  = _layer_status("prediction",
+        ["misjudged", "trajectory error", "failed to predict", "prediction error",
+         "did not anticipate", "miscalculated"],
+        ["correctly predicted", "trajectory assessed"],
+    )
+    plan_status  = _layer_status("planning",
+        ["failed to brake", "did not brake", "failed to stop", "planning failure",
+         "no response", "did not yield", "failed to yield"],
+        ["yielded", "safe maneuver", "correctly planned"],
+    )
+    ctrl_status  = _layer_status("control",
+        ["insufficient braking", "control failure", "actuator failure", "brake failure",
+         "steering failed", "latency", "too late"],
+        ["braked in time", "successfully stopped"],
+    )
+
+    def _is_active(s: str) -> bool:
+        return s in ("failure", "partial_failure")
+
+    rc = stack_layers.get("derived_root_cause", root_cause) if stack_layers else root_cause
 
     stages = []
 
-    # Stage 0 — environment / precondition
-    if env_factor:
+    # Stage 0 — Environment (precondition)
+    if _is_active(env_status):
         stages.append({
             "stage": "Environmental Condition",
-            "description": "Adverse environmental conditions present (weather, lighting, road surface) that may have reduced system effectiveness.",
-            "active": True, "terminal": False, "icon": "🌧️",
+            "description": "Adverse environmental conditions (weather, lighting, road surface) present — may have reduced AV sensor effectiveness.",
+            "active": True, "terminal": False, "icon": "🌧️", "layer": "environment",
+            "layer_status": env_status,
         })
     else:
         stages.append({
             "stage": "Environmental Condition",
             "description": "No significant environmental factors identified — nominal operating conditions assumed.",
-            "active": False, "terminal": False, "icon": "🌤️",
+            "active": False, "terminal": False, "icon": "🌤️", "layer": "environment",
+            "layer_status": env_status,
         })
 
-    # Stage 1 — human / third party action
-    if human_action and root_cause == "human":
+    # Stage 1 — Human / Third-Party Behavior
+    if human_status == "failure":
         stages.append({
             "stage": "Human / Third-Party Action",
-            "description": "A human driver, pedestrian, or third party performed an action that initiated or directly contributed to the collision.",
-            "active": True, "terminal": False, "icon": "🧑",
+            "description": "A driver, pedestrian, or third party made an erroneous action that directly initiated or caused the incident.",
+            "active": True, "terminal": rc == "human", "icon": "🧑", "layer": "human_behavior",
+            "layer_status": human_status,
         })
-    elif human_action:
+    elif _is_active(human_status):
         stages.append({
             "stage": "Human / Third-Party Action",
-            "description": "Human presence or action detected in the incident environment — assessed as a contributing but not primary causal factor.",
-            "active": True, "terminal": False, "icon": "🧑",
+            "description": "Unpredictable or unexpected human behavior contributed to incident conditions — assessed as a contributing, non-primary factor.",
+            "active": True, "terminal": False, "icon": "🧑", "layer": "human_behavior",
+            "layer_status": human_status,
         })
     else:
         stages.append({
             "stage": "Human / Third-Party Action",
             "description": "No significant human causal action identified from available reports.",
-            "active": False, "terminal": False, "icon": "🧑",
+            "active": False, "terminal": False, "icon": "🧑", "layer": "human_behavior",
+            "layer_status": human_status,
         })
 
-    # Stage 2 — perception
-    if perception_fail:
+    # Stage 2 — Perception
+    if perc_status == "failure":
         stages.append({
             "stage": "Perception Failure",
-            "description": "AV sensor stack failed to detect or correctly classify the hazard — the system was 'blind' to the threat.",
-            "active": True, "terminal": root_cause == "perception", "icon": "👁️",
+            "description": "AV sensor stack failed to detect or correctly classify the hazard — system was effectively 'blind' to the threat.",
+            "active": True, "terminal": rc == "perception", "icon": "👁️", "layer": "perception",
+            "layer_status": perc_status,
         })
-    elif perception_ok:
+    elif perc_status == "partial_failure":
+        stages.append({
+            "stage": "Perception (Degraded)",
+            "description": "Sensors detected the hazard late or with insufficient confidence — partial failure that degraded downstream decisions.",
+            "active": True, "terminal": False, "icon": "👁️", "layer": "perception",
+            "layer_status": perc_status,
+        })
+    elif perc_status == "success":
         stages.append({
             "stage": "Perception (Succeeded)",
-            "description": "Sensors correctly detected the hazard. Failure occurred downstream in the decision or control pipeline.",
-            "active": False, "terminal": False, "icon": "👁️",
+            "description": "Sensors correctly detected the hazard — failure occurred downstream in prediction, planning, or control.",
+            "active": False, "terminal": False, "icon": "👁️", "layer": "perception",
+            "layer_status": perc_status,
         })
     else:
         stages.append({
-            "stage": "Perception (Status Unknown)",
+            "stage": "Perception (Unknown)",
             "description": "Insufficient data to confirm whether the perception layer functioned correctly.",
-            "active": True, "terminal": False, "icon": "👁️",
+            "active": True, "terminal": False, "icon": "👁️", "layer": "perception",
+            "layer_status": perc_status,
         })
 
-    # Stage 3 — planning
-    if root_cause in ("planning", "perception") or response_fail:
-        is_terminal = root_cause == "planning"
+    # Stage 3 — Prediction (new explicit stage)
+    if pred_status == "failure":
+        stages.append({
+            "stage": "Prediction Error",
+            "description": "AV prediction module misjudged trajectory, speed, or intent of an obstacle — error propagated to unsafe planning decision.",
+            "active": True, "terminal": rc in ("planning/prediction",) and not _is_active(plan_status),
+            "icon": "🔮", "layer": "prediction", "layer_status": pred_status,
+        })
+    elif pred_status == "partial_failure":
+        stages.append({
+            "stage": "Prediction (Partial Error)",
+            "description": "Trajectory or speed estimation was inaccurate — contributed to suboptimal planning response.",
+            "active": True, "terminal": False, "icon": "🔮", "layer": "prediction",
+            "layer_status": pred_status,
+        })
+    elif pred_status == "success":
+        stages.append({
+            "stage": "Prediction (Succeeded)",
+            "description": "Trajectory and intent were correctly predicted — planning module received accurate inputs.",
+            "active": False, "terminal": False, "icon": "🔮", "layer": "prediction",
+            "layer_status": pred_status,
+        })
+    else:
+        stages.append({
+            "stage": "Prediction (Unknown)",
+            "description": "Insufficient data to determine whether prediction layer functioned correctly.",
+            "active": True, "terminal": False, "icon": "🔮", "layer": "prediction",
+            "layer_status": pred_status,
+        })
+
+    # Stage 4 — Planning
+    if _is_active(plan_status):
         stages.append({
             "stage": "Planning / Decision Failure",
             "description": (
-                "The planning module either received corrupted input (perception failure upstream) or failed to select an adequate manoeuvre despite valid sensor data."
-                if root_cause == "perception" else
-                "Planning module selected an inadequate response — incorrect trajectory, insufficient deceleration, or wrong avoidance strategy."
+                "Planning module received a corrupted prediction input and committed to an unsafe maneuver."
+                if _is_active(pred_status) else
+                "Planning module selected an inadequate response despite receiving valid sensor/prediction data — incorrect path, failed to yield, or insufficient deceleration."
             ),
-            "active": True, "terminal": is_terminal, "icon": "🧠",
+            "active": True, "terminal": rc in ("planning", "planning/prediction"), "icon": "🧠",
+            "layer": "planning", "layer_status": plan_status,
         })
     else:
         stages.append({
             "stage": "Planning / Decision",
-            "description": "Planning layer not identified as a primary failure point in this incident.",
-            "active": False, "terminal": False, "icon": "🧠",
+            "description": "Planning layer not identified as a primary failure point — selected response was appropriate.",
+            "active": False, "terminal": False, "icon": "🧠", "layer": "planning",
+            "layer_status": plan_status,
         })
 
-    # Stage 4 — control
-    control_fail = any(k in combined for k in [
-        "insufficient braking", "steering failed", "control failure", "actuator",
-        "brake failure", "mechanical failure"
-    ])
-    if control_fail:
+    # Stage 5 — Control / Actuation
+    if ctrl_status == "failure":
         stages.append({
             "stage": "Control / Actuation Failure",
-            "description": "The control or actuation layer failed to physically execute the commanded response — braking, steering, or acceleration commands were not properly realized.",
-            "active": True, "terminal": True, "icon": "🔧",
+            "description": "Control or actuation layer failed to physically execute the commanded response — braking/steering commands were not realized.",
+            "active": True, "terminal": rc == "control", "icon": "🔧", "layer": "control",
+            "layer_status": ctrl_status,
         })
-    elif response_fail and root_cause != "planning":
+    elif ctrl_status == "partial_failure":
         stages.append({
-            "stage": "Control / Actuation",
-            "description": "Control commands were issued but execution was insufficient to prevent the collision.",
-            "active": True, "terminal": False, "icon": "🔧",
+            "stage": "Control / Actuation (Partial)",
+            "description": "Response was executed but too late or with insufficient force — action was initiated but could not prevent the collision.",
+            "active": True, "terminal": False, "icon": "🔧", "layer": "control",
+            "layer_status": ctrl_status,
         })
     else:
         stages.append({
             "stage": "Control / Actuation",
-            "description": "No specific control/actuation failure identified.",
-            "active": False, "terminal": False, "icon": "🔧",
+            "description": "No specific control/actuation failure identified from available evidence.",
+            "active": False, "terminal": False, "icon": "🔧", "layer": "control",
+            "layer_status": ctrl_status,
         })
 
-    # Stage 5 — collision
+    # Stage 6 — Collision (terminal)
     severity_note = {
         "high":   "High-severity impact — injuries, fatalities, or significant property damage reported.",
         "medium": "Medium-severity impact — notable damage or minor injuries.",
         "low":    "Low-severity impact — minor contact or property damage only.",
-    }.get(risk_level, "")
+    }.get(risk_level, "Impact occurred.")
     stages.append({
         "stage": "Collision",
         "description": severity_note,
-        "active": True, "terminal": True, "icon": "💥",
+        "active": True, "terminal": True, "icon": "💥", "layer": None,
+        "layer_status": None,
     })
 
     return stages
@@ -1210,7 +1630,12 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
     conflict_score, conflicts = compute_conflict(police_adj, vehicle_adj)
     final = merge_results(police_adj, vehicle_adj, conflict_score)
     final, final_rules = apply_policy_rules(final, police_text + " " + vehicle_text)
-    liability   = compute_liability(final, police_text, vehicle_text, conflict_score)
+    # ── AV Stack Layer Analysis (runs before liability so it can influence it) ─
+    stack_layers = analyze_av_stack_layers(final, police_text, vehicle_text)
+    # Override root cause in final with the stack-derived determination
+    if stack_layers.get("derived_root_cause") and stack_layers["derived_root_cause"] != "unknown":
+        final["root_cause"] = stack_layers["derived_root_cause"]
+    liability   = compute_liability(final, police_text, vehicle_text, conflict_score, stack_layers)
     validation  = validate_and_correct(final, liability, police_text, vehicle_text)
     final       = validation["corrected_final"]
     liability   = validation["corrected_liability"]
@@ -1223,9 +1648,10 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         + apply_policy_rules(final, police_text + " " + vehicle_text)[1]
     ))
     decision_trace = build_decision_trace(
-        final, liability, police_text, vehicle_text, conflict_score, all_policy_rules, validation
+        final, liability, police_text, vehicle_text, conflict_score,
+        all_policy_rules, validation, stack_layers,
     )
-    causal_chain = build_causal_chain(final, police_text, vehicle_text)
+    causal_chain = build_causal_chain(final, police_text, vehicle_text, stack_layers)
 
     with st.spinner("Generating incident report draft..."):
         try:
@@ -1262,6 +1688,7 @@ if st.button("🔍 Run Investigation", type="primary", disabled=not can_run):
         "causal_chain":    causal_chain,
         "validation":      validation,
         "uncertainty":     uncertainty,
+        "stack_layers":    stack_layers,
     }
 
 # ── RESULTS (rendered from session state — persists across reruns) ──────────
@@ -1284,6 +1711,7 @@ if "last_result" in st.session_state:
     causal_chain   = r["causal_chain"]
     validation     = r["validation"]
     uncertainty    = r["uncertainty"]
+    stack_layers   = r.get("stack_layers")
 
     FIELDS = ["collision_type", "risk_level", "root_cause", "confidence"]
     LABELS = {
@@ -1353,6 +1781,113 @@ if "last_result" in st.session_state:
         delta_color="inverse",
     )
     st.info(final.get("reasoning", ""))
+
+    # ── AV SYSTEM FAILURE BREAKDOWN ──────────────────────────────────────────
+    st.divider()
+    st.subheader("🔬 AV System Failure Breakdown")
+
+    if stack_layers:
+        _derived_rc = stack_layers.get("derived_root_cause", final.get("root_cause", "unknown"))
+        _failed_l   = stack_layers.get("failed_layers", [])
+        _partial_l  = stack_layers.get("partial_layers", [])
+
+        # ── Summary bar of all 6 layers ────────────────────────────────────
+        layer_cols = st.columns(6)
+        for col, layer in zip(layer_cols, LAYER_ORDER):
+            ldata  = stack_layers.get(layer, {})
+            status = ldata.get("status", "unknown")
+            s_icon, s_label, s_fg, s_bg = STATUS_DISPLAY.get(status, ("❓", "Unknown", "#555", "#f5f5f5"))
+            l_icon, l_name = LAYER_DISPLAY.get(layer, ("📦", layer.replace("_", " ").title()))
+            col.markdown(
+                f"<div style='background:{s_bg};border:1px solid {s_fg};border-radius:8px;"
+                f"padding:10px 6px;text-align:center'>"
+                f"<div style='font-size:1.4rem'>{l_icon}</div>"
+                f"<div style='font-size:0.72rem;font-weight:700;color:#333;margin:3px 0 1px'>{l_name}</div>"
+                f"<div style='font-size:0.95rem'>{s_icon}</div>"
+                f"<div style='font-size:0.65rem;color:{s_fg};font-weight:600'>{s_label}</div>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+        # ── Derived root cause banner ───────────────────────────────────────
+        st.markdown("")
+        rc_display = ROOT_CAUSE_LABELS.get(_derived_rc, _derived_rc.replace("_", " ").title())
+        if _failed_l or _partial_l:
+            failed_names  = [LAYER_DISPLAY.get(l, (None, l))[1] for l in _failed_l]
+            partial_names = [LAYER_DISPLAY.get(l, (None, l))[1] for l in _partial_l]
+            rc_msg_parts  = []
+            if failed_names:
+                rc_msg_parts.append(f"❌ Failed: **{', '.join(failed_names)}**")
+            if partial_names:
+                rc_msg_parts.append(f"⚠️ Degraded: **{', '.join(partial_names)}**")
+            st.warning(
+                f"🔍 **Stack-Derived Root Cause: {rc_display}**\n\n"
+                + "  |  ".join(rc_msg_parts)
+            )
+        else:
+            st.info(
+                f"🔍 **Stack-Derived Root Cause: {rc_display}** "
+                f"— No explicit AV layer failures detected from keyword analysis."
+            )
+
+        # ── Per-layer detail expanders ──────────────────────────────────────
+        layer_failed_any = bool(_failed_l or _partial_l)
+        with st.expander("📋 Layer-by-Layer Evidence Detail", expanded=layer_failed_any):
+            for layer in LAYER_ORDER:
+                ldata   = stack_layers.get(layer, {})
+                status  = ldata.get("status", "unknown")
+                reasons = ldata.get("reasons", [])
+                ev_list = ldata.get("evidence", [])
+                s_icon, s_label, s_fg, s_bg = STATUS_DISPLAY.get(status, ("❓", "Unknown", "#555", "#f5f5f5"))
+                l_icon, l_name = LAYER_DISPLAY.get(layer, ("📦", layer.replace("_", " ").title()))
+
+                st.markdown(
+                    f"<div style='display:flex;align-items:center;gap:8px;margin:8px 0 4px'>"
+                    f"<span style='font-size:1.1rem'>{l_icon}</span>"
+                    f"<strong style='font-size:0.95rem'>{l_name}</strong>"
+                    f"<span style='background:{s_bg};color:{s_fg};border:1px solid {s_fg};"
+                    f"border-radius:4px;padding:1px 8px;font-size:0.7rem;font-weight:700'>"
+                    f"{s_icon} {s_label}</span>"
+                    f"</div>",
+                    unsafe_allow_html=True,
+                )
+
+                if reasons:
+                    st.markdown(
+                        "<small>**Matched signals:** "
+                        + " · ".join(f"`{r}`" for r in reasons[:5])
+                        + "</small>",
+                        unsafe_allow_html=True,
+                    )
+
+                SOURCE_STYLES = {
+                    "Police Report":  ("🚔", "#1a4f8a", "#e8f0fb"),
+                    "Vehicle Report": ("🤖", "#6b3a9e", "#f3eeff"),
+                }
+                if ev_list:
+                    for ev in ev_list:
+                        src   = ev.get("source", "Source")
+                        quote = ev.get("quote", "").strip().rstrip(".")
+                        _icon, _fg, _bg = SOURCE_STYLES.get(src, ("📄", "#444", "#f5f5f5"))
+                        st.markdown(
+                            f"<div style='margin:2px 0 2px 16px'>"
+                            f"<span style='background:{_bg};color:{_fg};border:1px solid {_fg};"
+                            f"border-radius:3px;padding:1px 6px;font-size:0.68rem;font-weight:600;"
+                            f"margin-right:6px'>{_icon} {src}</span>"
+                            f"<span style='font-size:0.8rem;color:#555;font-style:italic'>"
+                            f"&ldquo;{quote}&rdquo;</span>"
+                            f"</div>",
+                            unsafe_allow_html=True,
+                        )
+                elif status == "unknown":
+                    st.markdown(
+                        "<small style='color:#aaa;margin-left:16px'>No signals detected for this layer.</small>",
+                        unsafe_allow_html=True,
+                    )
+                st.markdown("<hr style='border:0;border-top:1px solid #eee;margin:6px 0'>",
+                            unsafe_allow_html=True)
+    else:
+        st.info("Stack layer analysis not available for this result.")
 
     # ── UNCERTAINTY LEVEL ────────────────────────────────────────────────────
     st.divider()
